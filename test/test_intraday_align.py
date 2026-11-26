@@ -7,8 +7,10 @@ import datetime as dt
 import pandas as pd
 import pytest
 
+from SayuStock.utils import render_text
 from SayuStock.render.compare import prepare_compare
 from SayuStock.utils.constant import ErroText
+from SayuStock.render.intraday import prepare_multi_intraday
 from SayuStock.utils.time_range import (
     Market,
     get_market_sessions,
@@ -334,7 +336,9 @@ def test_five_day_intraday_parse_and_render() -> None:
         _symbol(),
         ndays=5,
     )
-    assert not is_market_error(parsed) and parsed.ndays == 5
+    # 请求 5 日但数据只覆盖 2 个交易日：ndays 必须是实际覆盖天数而非请求天数，
+    # 否则多股对比里东财源的新股/停牌股「仅N日」标注会与文字版口径不一致
+    assert not is_market_error(parsed) and parsed.ndays == 2
 
     days = ("2026-08-26", "2026-08-27", "2026-08-28", "2026-08-31", "2026-09-01")
     points: list[IntradayPoint] = []
@@ -367,6 +371,18 @@ def test_five_day_intraday_parse_and_render() -> None:
     assert first_day["dt"].min().hour == 9 and first_day["dt"].max().hour == 15
     assert len(first_day) == len(last_day)
     assert "五日累计" in result.title_text and "今日" in result.title_text and abs(result.today_change - 0.5) < 1e-9
+
+    # 多股五日对比若某标的覆盖天数不足，图注与图卡应明确标注而非静默混比
+    full_s = IntradaySeries(symbol=sym, points=tuple(points), quote=_quote(sym, price), ndays=5, ref_close=3875.0)
+    short_sym = _symbol(code="515450", name="新基样本", asset_class=AssetClass.ETF, provider_symbol="1.515450")
+    short_pts = tuple(p for p in points if p.ts.date() >= dt.date(2026, 8, 28))
+    short_s = IntradaySeries(symbol=short_sym, points=short_pts, quote=_quote(short_sym, price), ndays=3)
+    page = prepare_multi_intraday([full_s, short_s])
+    assert not isinstance(page, str)
+    assert any("仅3日" in card.detail for card in page.legend)
+    assert any("覆盖天数不一致" in note and "仅3日" in note for note in page.notes)
+    multi_txt = render_text.single_stock_text([full_s, short_s], is_multi=True, ndays=5)
+    assert "[仅3日]" in multi_txt
 
 
 def test_cross_market_compare_aligns_on_calendar_day() -> None:

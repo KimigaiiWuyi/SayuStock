@@ -180,12 +180,19 @@ class EastMoneyRequester:
                 urls = [delay_url, url]
             else:
                 urls = [url, delay_url]
+        elif "push2his.eastmoney.com" in url:
+            # push2his 无备用域名，瞬断/超时给一次重试（总时长仍 ≤ 20s）
+            urls = [url, url]
 
         async with ClientSession(
             connector=TCPConnector(verify_ssl=True),
             headers=request_headers,
         ) as client:
-            for req_url in urls:
+            for idx, req_url in enumerate(urls):
+                if idx > 0 and req_url == urls[idx - 1]:
+                    # push2his 同址重试前的退避放在循环顶部：不占并发槽位、不握响应连接
+                    await asyncio.sleep(random.uniform(0.15, 0.35))
+                is_last = idx == len(urls) - 1
                 final_url = str(URL(req_url).with_query(params or {}))
                 logger.debug(f"[SayuStock][EM] 最终请求URL：{final_url}")
 
@@ -223,12 +230,12 @@ class EastMoneyRequester:
                                 f"[SayuStock][EM] 访问 {req_url} 失败, 错误码: {resp.status}, 错误返回: {raw_data}"
                             )
                             self._update_preferred_domain(req_url)
-                            if req_url != urls[-1]:
+                            if not is_last:
                                 continue
                             return -999
                         if isinstance(raw_data, int):
                             self._update_preferred_domain(req_url)
-                            if req_url != urls[-1]:
+                            if not is_last:
                                 continue
                             return raw_data
                         # 限流码换域名没用，立刻交给源链。再试 push2delay 会吃掉备用源的时间。
@@ -249,9 +256,12 @@ class EastMoneyRequester:
                     self._update_preferred_domain(req_url)
                 finally:
                     self.now_queue -= 1
-                if req_url == urls[-1]:
+                if is_last:
                     return -400016
-                logger.warning(f"[SayuStock][EM] 请求 {req_url} 失败, 尝试切换到备用域名...")
+                if urls[idx + 1] == req_url:
+                    logger.warning(f"[SayuStock][EM] 请求 {req_url} 失败, 准备重试...")
+                else:
+                    logger.warning(f"[SayuStock][EM] 请求 {req_url} 失败, 尝试切换到备用域名...")
         return -400016
 
     async def resolve_stock(self, query: str) -> Optional[EastMoneyStockItem]:
@@ -429,6 +439,29 @@ class EastMoneyRequester:
         trends = await self.get_stock_trends(sec_id)
         if not isinstance(trends, str):
             resp["trends"] = trends
+        resp["data"]["f58"] = f"{resp['data']['f58']} ({sec_type})"
+        return resp
+
+    @async_file_cache(market="{sec_id}", sector="single-stock-quote", suffix="json", minutes=2)
+    async def get_single_stock_quote(self, sec_id: str, sec_type: str) -> Union[Dict[str, Any], str]:
+        """仅获取个股实时盘口，不附带当日分时（供多日分时复用，减少冗余 trends2 请求）。"""
+        params: List[Tuple[str, Any]] = [
+            ("pz", "200"),
+            ("po", "1"),
+            ("np", "1"),
+            ("fltt", "2"),
+            ("invt", "2"),
+            ("fid", "f3"),
+            ("pn", "1"),
+            ("secid", sec_id),
+            ("fields", ",".join(SINGLE_STOCK_FIELDS)),
+        ]
+        url = "https://push2.eastmoney.com/api/qt/stock/get"
+        resp = await self.stock_request(url, "GET", params=params)
+        if isinstance(resp, int):
+            return f"[SayuStock] 请求错误, 错误码: {resp}！"
+        if resp["data"] is None:
+            return ErroText["notStock"]
         resp["data"]["f58"] = f"{resp['data']['f58']} ({sec_type})"
         return resp
 

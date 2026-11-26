@@ -14,13 +14,13 @@ from .parse import (
     parse_qt_line_hk,
     parse_qt_line_us,
     tencent_quote_only,
+    parse_fdays_payload,
     parse_kline_payload,
     parse_minute_payload,
-    intraday_from_minute_bars,
     tencent_symbol_from_secid,
 )
 from .._base import PartialMarketData, resolve_em_symbol, run_quote_batches, resolve_em_symbol_safe
-from .client import PROVIDER, fetch_minute, fetch_mkline, fetch_fqkline, fetch_qt_lines
+from .client import PROVIDER, fetch_fdays, fetch_minute, fetch_mkline, fetch_fqkline, fetch_qt_lines
 from ...enums import KlinePeriod
 from ...errors import MarketError, not_found, empty_error, unsupported, network_error
 from ...models import Quote, SymbolRef, KlineSeries, IntradaySeries
@@ -157,7 +157,7 @@ class TencentMarketData(PartialMarketData):
 
     async def intraday(self, query: str, *, ndays: int = 1) -> IntradaySeries | MarketError:
         if ndays > 1:
-            return await self._intraday_from_m1(query, ndays)
+            return await self._intraday_fdays(query, ndays)
         symbol = await self._symbol_of(query)
         if isinstance(symbol, MarketError):
             return symbol
@@ -181,8 +181,8 @@ class TencentMarketData(PartialMarketData):
             trade_date=trade_date,
         )
 
-    async def _intraday_from_m1(self, query: str, ndays: int) -> IntradaySeries | MarketError:
-        """五日分时：1 分钟 K 取最近若干交易日。东财 trends2 失败时由源链落到这里。"""
+    async def _intraday_fdays(self, query: str, ndays: int) -> IntradaySeries | MarketError:
+        """五日分时：走腾讯 day/query，避免 mkline m1 被 482 根上限截断为 2~3 日。"""
         symbol = await self._symbol_of(query)
         if isinstance(symbol, MarketError):
             return symbol
@@ -192,23 +192,14 @@ class TencentMarketData(PartialMarketData):
         if spot is not None:
             return spot
         days = 5 if ndays > 5 else ndays
-        payload = await fetch_mkline(qt_sym, "m1", min(2000, days * 240 + 30))
+        payload = await fetch_fdays(qt_sym)
         if isinstance(payload, str):
             return network_error(payload, provider=PROVIDER)
-        series = parse_kline_payload(
+        quote = await self.quote(query)
+        return parse_fdays_payload(
             payload,
             symbol=symbol,
             tencent_symbol=qt_sym,
-            period=KlinePeriod.M5,
-            unit="m1",
-            adjusted=False,
-        )
-        if isinstance(series, MarketError):
-            return series
-        quote = await self.quote(query)
-        return intraday_from_minute_bars(
-            series.bars,
-            symbol=symbol,
             quote=None if isinstance(quote, MarketError) else quote,
             ndays=days,
         )

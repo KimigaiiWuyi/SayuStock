@@ -636,6 +636,115 @@ def test_eastmoney_domain_fallback_and_headers(monkeypatch: pytest.MonkeyPatch) 
     timeout_hosts.add("push2delay.eastmoney.com")
     assert asyncio.run(requester.stock_request("https://push2.eastmoney.com/api/qt/stock/get")) == -400016
 
+    # push2his 断连应原地重试一次并成功，而明确限流 rc=-400016 立即返回不重试
+    his_calls = 0
+
+    class _HisSess(_Sess):
+        def request(self, _method: str, *, url: str, **_kwargs: object) -> _CM:
+            nonlocal his_calls
+            his_calls += 1
+            attempts.append(url)
+            if his_calls == 1:
+                return _CM(exc=em.ServerDisconnectedError("drop"))
+            if his_calls == 2:
+                return _CM(resp=_Resp({"rc": 0, "data": {"trends": []}}))
+            return _CM(resp=_Resp({"rc": -400016, "data": None}))
+
+    async def _no_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(em, "ClientSession", _HisSess)
+    monkeypatch.setattr(em.asyncio, "sleep", _no_sleep)
+    attempts.clear()
+    his_ok = asyncio.run(requester.stock_request("https://push2his.eastmoney.com/api/qt/stock/trends2/get"))
+    assert isinstance(his_ok, dict) and len(attempts) == 2
+    attempts.clear()
+    his_rl = asyncio.run(requester.stock_request("https://push2his.eastmoney.com/api/qt/stock/trends2/get"))
+    assert his_rl == -400016 and len(attempts) == 1
+
+    # 多日分时：东财只走盘口不拉冗余 1 日分时；腾讯走 day/query 不走 482 根 m1
+    from SayuStock.utils.market.adapters.eastmoney import provider as em_provider
+
+    em_calls: list[str] = []
+    tx_calls: list[str] = []
+
+    async def _fake_resolve(_q: str) -> tuple[str, str, str]:
+        return ("1.517900", "样本ETF", "基金")
+
+    async def _fake_em_quote_only(secid: str, _sec_type: str) -> dict[str, object]:
+        em_calls.append(f"quote_only:{secid}")
+        return {"data": {"f43": 1.68, "f57": "517900", "f58": "样本ETF (基金)", "f60": 1.66, "f170": 1.2}}
+
+    async def _forbid_single_stock(_secid: str, _sec_type: str) -> dict[str, object]:
+        raise AssertionError("ndays>1 不应调用附带当日分时的 get_single_stock")
+
+    async def _fake_em_trends(secid: str, ndays: int = 1) -> list[dict[str, object]]:
+        em_calls.append(f"trends:{secid}:{ndays}")
+        return [
+            {
+                "datetime": "2026-11-20 09:30",
+                "price": 1.67,
+                "open": 1.67,
+                "high": 1.67,
+                "low": 1.67,
+                "amount": 1,
+                "money": 1.0,
+                "avg_price": 1.67,
+            },
+            {
+                "datetime": "2026-11-26 14:30",
+                "price": 1.68,
+                "open": 1.68,
+                "high": 1.68,
+                "low": 1.68,
+                "amount": 1,
+                "money": 1.0,
+                "avg_price": 1.68,
+            },
+        ]
+
+    async def _fake_prev_close(_self: object, _q: str, _d: date) -> float:
+        return 1.674
+
+    async def _fake_tx_sym(_q: str) -> SymbolRef:
+        return _make_sym("1.517900", name="样本ETF")
+
+    async def _fake_fetch_fdays(sym: str) -> dict[str, object]:
+        tx_calls.append(f"fdays:{sym}")
+        return {
+            "code": 0,
+            "data": {
+                sym: {
+                    "data": [
+                        {"date": "20261126", "prec": "1.658", "data": ["0930 1.655 100 16550.0"]},
+                        {"date": "20261125", "prec": "1.661", "data": ["0930 1.661 100 16610.0"]},
+                    ]
+                }
+            },
+        }
+
+    async def _forbid_mkline(*_a: object, **_k: object) -> object:
+        raise AssertionError("五日分时不应再走 482 根上限的 mkline")
+
+    async def _fake_tx_quote(_self: object, _q: str) -> Quote:
+        return _make_quote("1.517900", name="样本ETF")
+
+    with (
+        patch.object(em_provider, "_resolve_code", _fake_resolve),
+        patch.object(em_provider.EASTMONEY_REQUESTER, "get_single_stock_quote", _fake_em_quote_only),
+        patch.object(em_provider.EASTMONEY_REQUESTER, "get_single_stock", _forbid_single_stock),
+        patch.object(em_provider.EASTMONEY_REQUESTER, "get_stock_trends", _fake_em_trends),
+        patch.object(em_provider.EastMoneyMarketData, "_window_prev_close", _fake_prev_close),
+        patch.object(tencent_provider, "resolve_em_symbol", _fake_tx_sym),
+        patch.object(tencent_provider, "fetch_fdays", _fake_fetch_fdays),
+        patch.object(tencent_provider, "fetch_mkline", _forbid_mkline),
+        patch.object(TencentMarketData, "quote", _fake_tx_quote),
+    ):
+        em_res = asyncio.run(em_provider.EastMoneyMarketData().intraday("517900", ndays=5))
+        tx_res = asyncio.run(TencentMarketData().intraday("517900", ndays=5))
+    assert isinstance(em_res, IntradaySeries) and em_calls == ["quote_only:1.517900", "trends:1.517900:5"]
+    assert isinstance(tx_res, IntradaySeries) and tx_calls == ["fdays:sh517900"] and tx_res.ref_close == 1.661
+
 
 def test_market_sessions_and_holidays() -> None:
     """各市场 BJT [start, end) 开收盘边界、周末及节假日日历。"""

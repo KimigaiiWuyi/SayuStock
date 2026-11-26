@@ -34,6 +34,7 @@ from .chart_page import (
     compact_number,
 )
 from ..utils.constant import ErroText
+from ..utils.time_range import get_session_anchor_date
 from ..utils.render_data import _intraday_day_axis, build_multi_stock_render_data, build_single_stock_render_data
 from ..utils.market.models import IntradaySeries
 from ..utils.market.display import source_footer
@@ -230,7 +231,13 @@ def prepare_multi_intraday(series_list: list[IntradaySeries]) -> ChartPage | str
     tick_positions: list[int] = []
     tick_labels: list[str] = []
     if ndays > 1:
-        starts, tick_positions, tick_labels = _day_boundaries(dates, prices[0], data.stocks[0].source)
+        # 参考标的先比覆盖天数（跨市场行数受会话时长干扰），天数相同再比行数
+        ref_keys = [
+            (item.source.ndays if item.source is not None else 0, len(rows))
+            for item, rows in zip(data.stocks, dates_by_stock, strict=True)
+        ]
+        ref_idx = max(range(len(ref_keys)), key=lambda i: ref_keys[i])
+        starts, tick_positions, tick_labels = _day_boundaries(dates, prices[ref_idx], data.stocks[ref_idx].source)
         tick_labels = [label.split("\n", 1)[0] for label in tick_labels]
     price = Panel("涨跌幅", LINE_HEIGHT, [])
     money = Panel("成交额 · 分标的堆叠", MONEY_HEIGHT, [], _timeline(xs, dates, tick_positions, tick_labels))
@@ -243,7 +250,10 @@ def prepare_multi_intraday(series_list: list[IntradaySeries]) -> ChartPage | str
     legend: list[Legend] = []
     entries: list[Mark] = []
     providers: list[str | None] = []
-    for item, color, pct, px in zip(data.stocks, colors, percentages, prices, strict=True):
+    short_notes: list[str] = []
+    for item, color, pct, px, series_dates in zip(
+        data.stocks, colors, percentages, prices, dates_by_stock, strict=True
+    ):
         _intraday_curve(price, dates, xs, pct, scale, color)
         last = next(((i, value) for i, value in reversed(list(enumerate(pct))) if value is not None), None)
         if last is None:
@@ -264,6 +274,11 @@ def prepare_multi_intraday(series_list: list[IntradaySeries]) -> ChartPage | str
         )
         detail = f"基准 {number_text(item.baseline, 3)} → {number_text(px[pos], 3)}"
         if ndays > 1:
+            code_id = item.source.symbol.provider_symbol or item.source.symbol.code if item.source is not None else ""
+            item_days = len({get_session_anchor_date(code_id, now_bjt=stamp) for stamp in series_dates})
+            if 0 < item_days < ndays:
+                detail = f"仅{item_days}日 · {detail}"
+                short_notes.append(f"{item.name}仅{item_days}日")
             detail += f" · 今日 {percent_text(item.today_change)}"
         legend.append(Legend(item.name, color, percent_text(change), detail, value_color=_change_color(change)))
         if item.source is not None:
@@ -276,6 +291,7 @@ def prepare_multi_intraday(series_list: list[IntradaySeries]) -> ChartPage | str
     _money_bars(money, xs, amounts[::-1], colors[::-1])
     suffix = f" · {ndays}日累计 / 今日" if ndays > 1 else ""
     date_range = f"{dates[0]:%Y-%m-%d} — {dates[-1]:%Y-%m-%d}"
+    notes = [f"覆盖天数不一致（{'、'.join(short_notes)}），累计涨跌按各自起始日计算"] if short_notes else []
     return ChartPage(
         "分时涨跌幅对比",
         f"{ndays}日分时",
@@ -283,6 +299,7 @@ def prepare_multi_intraday(series_list: list[IntradaySeries]) -> ChartPage | str
         [price, money],
         source_footer(*providers),
         legend,
+        notes=notes,
         width=MULTI_WIDTH,
         right_margin=MULTI_RIGHT_MARGIN,
     )

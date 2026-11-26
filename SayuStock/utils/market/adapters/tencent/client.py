@@ -23,6 +23,7 @@ QUOTE_URL = "https://qt.gtimg.cn/q="
 FQKLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 MKLINE_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
 MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
+FDAYS_URL = "https://web.ifzq.gtimg.cn/appstock/app/day/query"
 # hf_XAU 这类外盘符号带下划线；只认字母数字会把整行丢掉。
 _QT_RE = re.compile(r'v_(?P<sym>[A-Za-z0-9_]+)="(?P<line>[^"]*)"')
 
@@ -84,7 +85,7 @@ async def fetch_fqkline(symbol: str, unit: str, datalen: int) -> object | str:
 
 @async_file_cache(market="{symbol}", sector="tencent-mkline-{unit}", suffix="json", sp="{datalen}", minutes=2)
 async def fetch_mkline(symbol: str, unit: str, datalen: int) -> object | str:
-    """分钟 K；unit ∈ m1|m5|m15|m30|m60。m1 供五日分时拼接。"""
+    """分钟 K；unit ∈ m5|m15|m30|m60。"""
     params = {"param": f"{symbol},{unit},,,{datalen}"}
     payload = await _get_json(MKLINE_URL, params)
     if isinstance(payload, MarketError):
@@ -96,6 +97,15 @@ async def fetch_mkline(symbol: str, unit: str, datalen: int) -> object | str:
 async def fetch_minute(symbol: str) -> object | str:
     """当日分时；data.<sym>.data.data 为 "HHMM price 累计量(手) 累计额" 列表。"""
     payload = await _get_json(MINUTE_URL, {"code": symbol})
+    if isinstance(payload, MarketError):
+        return payload.message
+    return payload
+
+
+@async_file_cache(market="{symbol}", sector="tencent-fdays", suffix="json", minutes=2)
+async def fetch_fdays(symbol: str) -> object | str:
+    """五日分时；data.<sym>.data 为按交易日倒序的每日分时（含 prec 昨收）。"""
+    payload = await _get_json(FDAYS_URL, {"code": symbol})
     if isinstance(payload, MarketError):
         return payload.message
     return payload

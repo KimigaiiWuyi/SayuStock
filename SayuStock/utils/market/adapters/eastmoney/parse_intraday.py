@@ -9,6 +9,7 @@ from ...errors import MarketError, empty_error, parse_error
 from ...models import Quote, SymbolRef, IntradayPoint, IntradaySeries
 from .json_util import as_mapping
 from .map_fields import PROVIDER
+from ....time_range import get_session_anchor_date
 
 
 def _parse_ts(raw: str) -> datetime | None:
@@ -130,6 +131,12 @@ def parse_intraday_from_trends_list(
     if not points:
         return empty_error("分时解析后为空", provider=PROVIDER)
     days = ndays if ndays > 1 else 1
+    if days > 1:
+        # ndays 语义是实际覆盖的交易日数（与腾讯源一致），不是请求天数：
+        # 新股/停牌股请求 5 日实得 3 日时，下游「仅N日」标注才能对齐真实覆盖。
+        code_id = symbol.provider_symbol or symbol.code
+        actual = len({get_session_anchor_date(code_id, now_bjt=point.ts) for point in points})
+        days = min(days, actual)
     return IntradaySeries(symbol=symbol, points=points, quote=quote, ndays=days)
 
 

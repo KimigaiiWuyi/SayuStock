@@ -309,18 +309,20 @@ def single_stock_text(
     span = f"{ndays}日分时" if ndays > 1 else "分时"
     if is_multi or isinstance(series, list):
         items = series if isinstance(series, list) else [series]
+        max_days = max((it.ndays for it in items if isinstance(it, IntradaySeries)), default=ndays)
         parts: list[str] = []
         for item in items:
             if not isinstance(item, IntradaySeries):
                 continue
+            short_tag = f" [仅{item.ndays}日]" if max_days > 1 and 0 < item.ndays < max_days else ""
             q = item.quote
             name = item.symbol.display_name
             if q is None:
                 last = item.points[-1].price if item.points else None
-                parts.append(f"{name}: 最新 {last}")
+                parts.append(f"{name}{short_tag}: 最新 {last}")
                 continue
             parts.append(
-                f"{q.symbol.display_name}: 最新 {q.price}  "
+                f"{q.symbol.display_name}{short_tag}: 最新 {q.price}  "
                 f"涨跌幅 {q.change_pct}%  换手率 {q.turnover_rate}%  "
                 f"成交额 {q.amount}"
             )

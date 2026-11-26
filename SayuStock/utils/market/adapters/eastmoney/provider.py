@@ -229,7 +229,11 @@ class EastMoneyMarketData:
         days = ndays if ndays > 1 else 1
         if days > 5:
             days = 5
-        raw = await EASTMONEY_REQUESTER.get_single_stock(secid, sec_type)
+        raw = (
+            await EASTMONEY_REQUESTER.get_single_stock_quote(secid, sec_type)
+            if days > 1
+            else await EASTMONEY_REQUESTER.get_single_stock(secid, sec_type)
+        )
         quote: Quote | None = None
         if not isinstance(raw, str):
             q = parse_quote_payload(raw, provider_symbol=secid, sec_type=sec_type)

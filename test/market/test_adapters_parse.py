@@ -32,7 +32,6 @@ from SayuStock.utils.market.compat import (
 )
 from SayuStock.utils.market.errors import is_market_error
 from SayuStock.utils.market.models import (
-    Bar,
     Quote,
     IpoEvent,
     SymbolRef,
@@ -84,8 +83,9 @@ from SayuStock.utils.market.adapters.tencent.parse import (
     parse_qt_line_hk,
     parse_qt_line_us,
     tencent_quote_only,
+    parse_fdays_payload,
     parse_kline_payload as parse_tencent_kline_payload,
-    intraday_from_minute_bars,
+    parse_minute_payload,
     tencent_symbol_from_secid,
 )
 from SayuStock.utils.market.adapters.aastocks.parse import (
@@ -552,51 +552,130 @@ def test_tencent_parse_qt_kline_and_ndays() -> None:
     )
     assert not is_market_error(kl) and kl.bars[0].volume == 2489100.0
 
-    bars = [
-        Bar(
-            ts=datetime(2026, 10, 7, 15, 0),
-            open=90.0,
-            high=90.0,
-            low=90.0,
-            close=90.0,
-            volume=100.0,
-            amount=1000.0,
-            amplitude=None,
-            change_pct=None,
-            change_amount=None,
-            turnover_rate=None,
-        ),
-        Bar(
-            ts=datetime(2026, 10, 8, 15, 0),
-            open=100.0,
-            high=100.0,
-            low=100.0,
-            close=100.0,
-            volume=100.0,
-            amount=1000.0,
-            amplitude=None,
-            change_pct=None,
-            change_amount=None,
-            turnover_rate=None,
-        ),
-        Bar(
-            ts=datetime(2026, 10, 9, 15, 0),
-            open=104.0,
-            high=104.0,
-            low=104.0,
-            close=104.0,
-            volume=100.0,
-            amount=700.0,
-            amplitude=None,
-            change_pct=None,
-            change_amount=None,
-            turnover_rate=None,
-        ),
-    ]
-    nd = intraday_from_minute_bars(bars, symbol=_sym(), quote=None, ndays=2)
-    assert (
-        isinstance(nd, IntradaySeries) and nd.ref_close == 90.0 and nd.quote is not None and nd.quote.change_pct == 4.0
+    # 688 K 线量单位同为股（2026-11-26 实盘：日量 7438663 与 m5 合计、盘口量完全一致）
+    kl688 = parse_tencent_kline_payload(
+        {
+            "code": 0,
+            "data": {"sh688001": {"qfqday": [["2026-11-26", "31.52", "30.75", "32.25", "30.01", "7438663"]]}},
+        },
+        symbol=_sym("1.688001", "华兴源创"),
+        tencent_symbol="sh688001",
+        period=KlinePeriod.D1,
+        unit="day",
+        adjusted=True,
     )
+    assert not is_market_error(kl688) and kl688.bars[0].volume == 7438663.0
+
+    fdays_payload = {
+        "code": 0,
+        "data": {
+            "sh517900": {
+                "data": [
+                    {
+                        "date": "20261126",
+                        "prec": "1.658",
+                        "data": ["0930 1.655 393 65042.00", "1430 1.681 1000 166000.00"],
+                    },
+                    {
+                        "date": "20261125",
+                        "prec": "1.661",
+                        "data": [
+                            "0930 1.661 714 118595.00",
+                            "1500 1.658 125363 20719903.00",
+                            "1530 1.658 125373 20721561.00",
+                        ],
+                    },
+                    {"date": "20261124", "prec": "1.663", "data": ["0930 1.660 200 33200.00"]},
+                    {"date": "20261123", "prec": "1.676", "data": ["0930 1.678 525 88095.00"]},
+                    {"date": "20261120", "prec": "1.674", "data": ["0930 1.670 415 69305.00"]},
+                ]
+            }
+        },
+    }
+    fdays = parse_fdays_payload(fdays_payload, symbol=_sym("1.517900", "ETF"), tencent_symbol="sh517900", quote=None)
+    assert isinstance(fdays, IntradaySeries)
+    assert fdays.ndays == 5 and fdays.ref_close == 1.674
+    assert fdays.points[0].ts == datetime(2026, 11, 20, 9, 30)
+    assert fdays.points[-1].ts == datetime(2026, 11, 26, 14, 30)
+    assert all((p.ts.hour, p.ts.minute) <= (15, 0) for p in fdays.points)
+    assert fdays.points[-1].amount == pytest.approx(100958.0)
+
+    bse_fdays = parse_fdays_payload(
+        {
+            "code": 0,
+            "data": {
+                "bj920002": {
+                    "data": [
+                        {"date": "20261126", "prec": "42.65", "data": ["0930 42.67 100"]},
+                        {"date": "20261125", "prec": "45.83", "data": ["0930 43.00 200"]},
+                    ]
+                }
+            },
+        },
+        symbol=_sym("0.920002", "北交所样本"),
+        tencent_symbol="bj920002",
+        quote=None,
+    )
+    assert isinstance(bse_fdays, IntradaySeries) and bse_fdays.ndays == 2 and bse_fdays.ref_close == 45.83
+    assert all(p.amount == 0.0 for p in bse_fdays.points)
+
+    one_day_only = parse_fdays_payload(
+        {"code": 0, "data": {"sh517900": {"data": [{"date": "20261126", "prec": "1.658", "data": ["0930 1.655 10"]}]}}},
+        symbol=_sym("1.517900", "ETF"),
+        tencent_symbol="sh517900",
+        quote=None,
+    )
+    assert is_market_error(one_day_only) and one_day_only.code == "empty"
+
+    # 科创板 688 量单位为股（2026-11-26 实盘核验）：分时累计量不再 ×100，
+    # 且 均价=累计额/累计量 必须落在价格量级；主板仍为手
+    kx_fdays = parse_fdays_payload(
+        {
+            "code": 0,
+            "data": {
+                "sh688001": {
+                    "data": [
+                        {"date": "20261126", "prec": "30.98", "data": ["0930 31.52 48713 1535434.00"]},
+                        {"date": "20261125", "prec": "31.20", "data": ["0930 31.10 9000 280000.00"]},
+                    ]
+                }
+            },
+        },
+        symbol=_sym("1.688001", "华兴源创"),
+        tencent_symbol="sh688001",
+        quote=None,
+    )
+    assert isinstance(kx_fdays, IntradaySeries)
+    assert kx_fdays.points[-1].volume == pytest.approx(48713.0)
+    assert kx_fdays.points[-1].avg_price == pytest.approx(31.52, abs=0.01)
+
+    minute688 = parse_minute_payload(
+        {
+            "code": 0,
+            "data": {"sh688001": {"data": {"data": ["0930 31.52 48713 1535434.00", "0931 31.60 49000 1549000.00"]}}},
+        },
+        symbol=_sym("1.688001", "华兴源创"),
+        tencent_symbol="sh688001",
+        quote=None,
+        trade_date="2026-11-26",
+    )
+    assert isinstance(minute688, IntradaySeries)
+    assert minute688.points[0].volume == pytest.approx(48713.0)
+    assert minute688.points[0].avg_price == pytest.approx(31.52, abs=0.01)
+
+    minute519 = parse_minute_payload(
+        {"code": 0, "data": {"sh600519": {"data": {"data": ["0930 1470.00 555 81585000.00"]}}}},
+        symbol=_sym(),
+        tencent_symbol="sh600519",
+        quote=None,
+        trade_date="2026-11-26",
+    )
+    assert isinstance(minute519, IntradaySeries)
+    assert minute519.points[0].volume == pytest.approx(55500.0)
+    assert minute519.points[0].avg_price == pytest.approx(1470.0, abs=0.01)
+
+    qt688 = parse_qt_line(qt_cn.replace("600519", "688001"), symbol=_sym("1.688001", "华兴源创"))
+    assert not is_market_error(qt688) and qt688.volume == 24891.0
 
 
 def test_ths_parse_snapshot_bars_and_errors() -> None:

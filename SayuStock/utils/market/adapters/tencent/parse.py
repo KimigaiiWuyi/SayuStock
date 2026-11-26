@@ -76,6 +76,14 @@ def _f(parts: Sequence[str], idx: int) -> float | None:
         return None
 
 
+def _a_share_volume_scale(code: str) -> float:
+    """科创板 688 腾讯成交量单位为股，主板/ETF/指数为手（2026-11-26 实盘核验：
+
+    sh688001 盘口量与分时累计量、成交额/量≈现价均只在「股」口径下自洽）。
+    """
+    return 1.0 if code.startswith("688") else 100.0
+
+
 def parse_qt_line(
     line: str,
     *,
@@ -86,7 +94,7 @@ def parse_qt_line(
     """qt.gtimg.cn ~ 分隔行 → Quote。
 
     列序（~ 分隔）：1 名称, 2 代码, 3 现价, 4 昨收, 5 今开, 30 时间,
-    31 涨跌, 32 涨跌%, 33 最高, 34 最低, 36 量(手), 37 额(万), 38 换手%,
+    31 涨跌, 32 涨跌%, 33 最高, 34 最低, 36 量(手/688 为股), 37 额(万), 38 换手%,
     39 PE, 44 流通市值(亿), 45 总市值(亿), 46 PB, 47 涨停, 48 跌停。
     """
     parts = line.split("~")
@@ -115,7 +123,7 @@ def parse_qt_line(
             as_of = datetime.strptime(raw_ts[:14], "%Y%m%d%H%M%S")
         except ValueError:
             as_of = None
-    volume_hand = _f(parts, 36)
+    volume_raw = _f(parts, 36)
     amount_wan = _f(parts, 37)
     float_cap_yi = _f(parts, 44)
     total_cap_yi = _f(parts, 45)
@@ -135,7 +143,7 @@ def parse_qt_line(
         prev_close=prev_close,
         change_pct=_f(parts, 32),
         change_amount=_f(parts, 31),
-        volume=volume_hand * 100.0 if volume_hand is not None else None,
+        volume=volume_raw * _a_share_volume_scale(symbol.code) if volume_raw is not None else None,
         amount=amount_wan * 10000.0 if amount_wan is not None else None,
         turnover_rate=_f(parts, 38),
         pe=_f(parts, 39),
@@ -372,8 +380,8 @@ def _parse_bar_ts(raw: str) -> datetime | None:
     return None
 
 
-def _bars_from_rows(rows: Sequence[Any]) -> list[Bar]:
-    """腾讯 K 行 [时间,开,收,高,低,量(手),...] → Bar。注意列序为开、收、高、低。"""
+def _bars_from_rows(rows: Sequence[Any], *, vol_scale: float = 100.0) -> list[Bar]:
+    """腾讯 K 行 [时间,开,收,高,低,量(手/688 为股),...] → Bar。注意列序为开、收、高、低。"""
     bars: list[Bar] = []
     for row in rows:
         if not isinstance(row, (list, tuple)) or len(row) < 6:
@@ -386,7 +394,7 @@ def _bars_from_rows(rows: Sequence[Any]) -> list[Bar]:
             close = float(row[2])
             high = float(row[3])
             low = float(row[4])
-            volume_hand = float(row[5])
+            volume_raw = float(row[5])
         except (TypeError, ValueError):
             continue
         bars.append(
@@ -396,7 +404,7 @@ def _bars_from_rows(rows: Sequence[Any]) -> list[Bar]:
                 high=high,
                 low=low,
                 close=close,
-                volume=volume_hand * 100.0,
+                volume=volume_raw * vol_scale,
                 amount=None,
                 amplitude=None,
                 change_pct=None,
@@ -436,7 +444,7 @@ def parse_kline_payload(
     rows = _payload_rows(payload, tencent_symbol, unit)
     if isinstance(rows, MarketError):
         return rows
-    bars = _bars_from_rows(rows)
+    bars = _bars_from_rows(rows, vol_scale=_a_share_volume_scale(symbol.code))
     if not bars:
         return empty_error("腾讯K线解析后为空", provider=PROVIDER)
     return KlineSeries(symbol=symbol, period=period, bars=tuple(bars), adjusted=adjusted)
@@ -486,64 +494,6 @@ def _quote_from_intraday(
     )
 
 
-def intraday_from_minute_bars(
-    bars: Sequence[Bar],
-    *,
-    symbol: SymbolRef,
-    quote: Quote | None,
-    ndays: int,
-) -> IntradaySeries | MarketError:
-    """分钟 K → 多日分时。不足两个交易日视为本源没有五日数据。"""
-    ordered = sorted(bars, key=lambda bar: bar.ts)
-    days: list[datetime] = []
-    for bar in ordered:
-        if not days or days[-1].date() != bar.ts.date():
-            days.append(bar.ts)
-    if len(days) < 2:
-        return empty_error("腾讯分钟线不足两个交易日", provider=PROVIDER)
-    keep_days = {item.date() for item in days[-ndays:]}
-    window = [bar for bar in ordered if bar.ts.date() in keep_days]
-    first_ts = window[0].ts
-    prior = [bar for bar in ordered if bar.ts < first_ts]
-    ref_close = prior[-1].close if prior else None
-    points: list[IntradayPoint] = []
-    current: datetime | None = None
-    day_open = 0.0
-    day_high = 0.0
-    day_low = 0.0
-    for bar in window:
-        if current is None or bar.ts.date() != current.date():
-            current = bar.ts
-            day_open = bar.open
-            day_high = bar.high
-            day_low = bar.low
-        else:
-            day_high = max(day_high, bar.high)
-            day_low = min(day_low, bar.low)
-        points.append(
-            IntradayPoint(
-                ts=bar.ts,
-                price=bar.close,
-                open=day_open,
-                high=day_high,
-                low=day_low,
-                volume=bar.volume,
-                amount=bar.amount if bar.amount is not None else 0.0,
-                avg_price=bar.close,
-            )
-        )
-    if not points:
-        return empty_error("腾讯分钟线解析后为空", provider=PROVIDER)
-    header = quote if quote is not None else _quote_from_intraday(symbol, points, ref_close)
-    return IntradaySeries(
-        symbol=symbol,
-        points=tuple(points),
-        quote=header,
-        ndays=min(ndays, len(keep_days)),
-        ref_close=ref_close,
-    )
-
-
 def _minute_rows(payload: object, tencent_symbol: str) -> list[str] | MarketError:
     if not isinstance(payload, Mapping):
         return parse_error("腾讯分时 payload 非对象", provider=PROVIDER)
@@ -570,10 +520,11 @@ def parse_minute_payload(
     quote: Quote | None,
     trade_date: str,
 ) -> IntradaySeries | MarketError:
-    """分时 "HHMM price 累计量(手) 累计额(元)" → IntradaySeries（分钟差分）。"""
+    """分时 "HHMM price 累计量(手/688 为股) 累计额(元)" → IntradaySeries（分钟差分）。"""
     rows = _minute_rows(payload, tencent_symbol)
     if isinstance(rows, MarketError):
         return rows
+    vol_scale = _a_share_volume_scale(symbol.code)
     points: list[IntradayPoint] = []
     open_px: float | None = None
     day_high: float | None = None
@@ -591,7 +542,7 @@ def parse_minute_payload(
             continue
         try:
             price = float(parts[1])
-            cum_vol = float(parts[2]) * 100.0  # 手 → 股
+            cum_vol = float(parts[2]) * vol_scale
             cum_amount = float(parts[3])
         except ValueError:
             continue
@@ -624,3 +575,150 @@ def parse_minute_payload(
     if not points:
         return empty_error("腾讯分时解析后为空", provider=PROVIDER)
     return IntradaySeries(symbol=symbol, points=tuple(points), quote=quote, ndays=1)
+
+
+def _fdays_entries(payload: object, tencent_symbol: str) -> list[Mapping[str, object]] | MarketError:
+    if not isinstance(payload, Mapping):
+        return parse_error("腾讯五日分时 payload 非对象", provider=PROVIDER)
+    data = payload["data"] if "data" in payload else None
+    if not isinstance(data, Mapping) or tencent_symbol not in data:
+        return empty_error("腾讯五日分时 data 为空", provider=PROVIDER)
+    node = data[tencent_symbol]
+    if not isinstance(node, Mapping):
+        return parse_error("腾讯五日分时节点非对象", provider=PROVIDER)
+    raw_days = node["data"] if "data" in node else None
+    if not isinstance(raw_days, list) or not raw_days:
+        return empty_error("腾讯五日分时为空", provider=PROVIDER)
+    entries = [item for item in raw_days if isinstance(item, Mapping)]
+    if not entries:
+        return empty_error("腾讯五日分时缺少交易日条目", provider=PROVIDER)
+    return entries
+
+
+def _parse_positive_float(raw: object) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if isfinite(val) and val > 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text or text == "-":
+            return None
+        try:
+            val = float(text)
+        except ValueError:
+            return None
+        return val if isfinite(val) and val > 0 else None
+    return None
+
+
+def _parse_day_minute_rows(
+    rows: Sequence[str],
+    *,
+    trade_date: str,
+    vol_scale: float,
+) -> list[IntradayPoint]:
+    """单日 "HHMM price 累计量 [累计额]" → 分钟差分点列（过滤 15:00 后盘后固定价）。"""
+    points: list[IntradayPoint] = []
+    open_px: float | None = None
+    day_high: float | None = None
+    day_low: float | None = None
+    prev_cum_vol = 0.0
+    prev_cum_amount = 0.0
+    for row in rows:
+        parts = row.split()
+        if len(parts) < 3:
+            continue
+        hhmm = parts[0].strip()
+        if len(hhmm) != 4 or not hhmm.isdigit() or hhmm > "1500":
+            continue
+        try:
+            price = float(parts[1])
+            cum_vol = float(parts[2]) * vol_scale
+            cum_amount = float(parts[3]) if len(parts) >= 4 else None
+        except ValueError:
+            continue
+        if not isfinite(price) or price <= 0:
+            continue
+        try:
+            ts = datetime.strptime(f"{trade_date} {hhmm[:2]}:{hhmm[2:]}", "%Y-%m-%d %H:%M")
+        except ValueError:
+            continue
+        minute_vol = max(0.0, cum_vol - prev_cum_vol)
+        prev_cum_vol = cum_vol
+        if cum_amount is not None and isfinite(cum_amount):
+            minute_amount = max(0.0, cum_amount - prev_cum_amount)
+            prev_cum_amount = cum_amount
+            avg_price = cum_amount / cum_vol if cum_vol > 0 else price
+        else:
+            minute_amount = 0.0
+            avg_price = price
+        if open_px is None:
+            open_px = price
+        day_high = price if day_high is None else max(day_high, price)
+        day_low = price if day_low is None else min(day_low, price)
+        points.append(
+            IntradayPoint(
+                ts=ts,
+                price=price,
+                open=open_px,
+                high=day_high,
+                low=day_low,
+                volume=minute_vol,
+                amount=minute_amount,
+                avg_price=avg_price,
+            )
+        )
+    return points
+
+
+def parse_fdays_payload(
+    payload: object,
+    *,
+    symbol: SymbolRef,
+    tencent_symbol: str,
+    quote: Quote | None,
+    ndays: int = 5,
+) -> IntradaySeries | MarketError:
+    """腾讯 day/query 五日分时 → IntradaySeries（升序拼接，带窗口前收 prec 与分钟额）。"""
+    entries = _fdays_entries(payload, tencent_symbol)
+    if isinstance(entries, MarketError):
+        return entries
+    by_date: dict[str, tuple[float | None, list[str]]] = {}
+    for entry in entries:
+        date_raw = str(entry["date"]).strip() if "date" in entry else ""
+        if len(date_raw) != 8 or not date_raw.isdigit():
+            continue
+        raw_rows = entry["data"] if "data" in entry else None
+        if not isinstance(raw_rows, list) or not raw_rows:
+            continue
+        rows = [r for r in raw_rows if isinstance(r, str)]
+        if not rows:
+            continue
+        prec = _parse_positive_float(entry["prec"]) if "prec" in entry else None
+        by_date[date_raw] = (prec, rows)
+    sorted_dates = sorted(by_date)
+    limit = 5 if ndays > 5 else max(2, ndays)
+    selected_dates = sorted_dates[-limit:]
+    vol_scale = _a_share_volume_scale(symbol.code)
+    all_points: list[IntradayPoint] = []
+    valid_days: list[tuple[str, float | None]] = []
+    for date_key in selected_dates:
+        prec, rows = by_date[date_key]
+        trade_date = f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}"
+        day_points = _parse_day_minute_rows(rows, trade_date=trade_date, vol_scale=vol_scale)
+        if day_points:
+            valid_days.append((date_key, prec))
+            all_points.extend(day_points)
+    if len(valid_days) < 2 or not all_points:
+        return empty_error("腾讯五日分时不足两个交易日", provider=PROVIDER)
+    ref_close = valid_days[0][1]
+    header = quote if quote is not None else _quote_from_intraday(symbol, all_points, ref_close)
+    return IntradaySeries(
+        symbol=symbol,
+        points=tuple(all_points),
+        quote=header,
+        ndays=min(limit, len(valid_days)),
+        ref_close=ref_close,
+    )
