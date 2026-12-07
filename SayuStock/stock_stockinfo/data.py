@@ -66,6 +66,7 @@ class CloudMapDataService:
                 raw_data = "行业云图需要后跟行业名称, 例如： 行业云图 水泥"
         elif market == "概念云图":
             if resolved_sector:
+                # 成分名单走数据中心单请求缓存；行情复用大盘 hotmap
                 resolved_sector, raw_data = await self.fetch_concept(resolved_sector)
             else:
                 raw_data = "概念云图需要后跟概念类型, 例如： 概念云图 华为欧拉"

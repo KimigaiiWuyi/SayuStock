@@ -16,6 +16,7 @@ from ..models import (
     BreadthBar,
     KlineSeries,
     ValueSeries,
+    BoardMembers,
     RankSnapshot,
     BoardSnapshot,
     IntradaySeries,
@@ -42,6 +43,10 @@ class CompositeMarketData:
         self._crypto = crypto
         self._vix = vix
         self._fund = fund
+
+    @property
+    def equity(self) -> MarketDataPort:
+        return self._equity
 
     def _route(self, query: str) -> MarketDataPort:
         if is_vix_query(query):
@@ -128,6 +133,9 @@ class CompositeMarketData:
         sort_asc: bool = False,
     ) -> BoardSnapshot | MarketError:
         return await self._equity.board(kind, sector=sector, limit=limit, sort_asc=sort_asc)
+
+    async def board_members(self, board_code: str) -> BoardMembers | MarketError:
+        return await self._equity.board_members(board_code)
 
     async def rank_list(
         self,

@@ -1,29 +1,48 @@
-"""把用户输入的行业/概念名对上东财板块菜单。
+"""把用户输入的行业/概念名对上板块菜单，并复用大盘 hotmap 组装云图。
 
-行业云图：成分代码优先仓库内申万三级表；L3 缺表时才走 BK 名单 30 天缓存。
-行情只复用大盘 hotmap，禁止每次按 BK 翻页拉成分行情。
+行业云图：成分代码优先仓库内申万三级表，缺表再走 board_members 30 天缓存。
+概念云图：成分代码走 board_members 单请求缓存（常规 24 小时 / 动态 60 分钟）。
+行情统一复用大盘 hotmap，仅在名单/热图失败或交集为空时回退 board 成分行情。
 """
 
 from __future__ import annotations
 
+import json
+import time
+import asyncio
 from typing import Literal
+from pathlib import Path
+from weakref import WeakValueDictionary
+from datetime import datetime
+from tempfile import NamedTemporaryFile
 from dataclasses import replace
 from collections.abc import AsyncIterator
 
+import aiofiles
+
 from gsuid_core.logger import logger
 
-from .market import get_market, is_market_error
+from .market import MarketDataPort, get_market, is_market_error
 from .constant import ErroText, chinese_stocks
-from .stock.utils import async_file_cache
+from .stock.utils import get_file
+from .market.enums import BoardKind
 from .market.errors import MarketError
-from .market.models import BoardSnapshot
+from .market.models import BoardRow, BoardSnapshot
+from .market.adapters._base import BJ_CODE_PREFIXES
 
 _QUERY_TAILS = ("云图", "板块", "行业", "概念")
 _LEVEL_TAILS = ("Ⅲ", "Ⅱ", "III", "II")
 _INDUSTRY_L1 = frozenset(info["industry_l1"] for info in chinese_stocks.values() if info["industry_l1"] != "未知")
-# 成分股名单几乎不改；30 天够用，避免行业云图反复打 clist 翻页
+# 行业成分几乎不变（30 天）；常规概念 24 小时，动态/规则概念 60 分钟
 INDUSTRY_MEMBER_CACHE_MINUTES = 30 * 24 * 60
-_member_mem: dict[str, list[str]] = {}
+CONCEPT_MEMBER_CACHE_MINUTES = 24 * 60
+DYNAMIC_CONCEPT_MEMBER_CACHE_MINUTES = 60
+# 超过上限说明 hotmap 本身异常残缺，直接回退 board() 而非大批量补价
+_MAX_HOTMAP_BACKFILL = 300
+_member_mem: dict[tuple[Literal["industry", "concept"], str], tuple[float, list[str]]] = {}
+_member_locks: WeakValueDictionary[
+    tuple[asyncio.AbstractEventLoop, Literal["industry", "concept"], str], asyncio.Lock
+] = WeakValueDictionary()
 
 
 def _strip_known_tails(text: str, tails: tuple[str, ...]) -> str:
@@ -139,42 +158,134 @@ def _codes_from_payload(payload: object) -> list[str] | None:
     return codes
 
 
-@async_file_cache(
-    market="industry-members",
-    sector="{bk_code}",
-    suffix="json",
-    minutes=INDUSTRY_MEMBER_CACHE_MINUTES,
-)
-async def _fetch_board_member_payload(bk_code: str) -> dict[str, object] | str:
-    """只缓存代码列表；涨跌幅不进这份缓存。错误 str 不会落盘。"""
-    snap = await get_market().board(bk_code, limit=None, sort_asc=False)
-    if is_market_error(snap):
-        return snap.message
-    codes = [row.code for row in snap.rows if row.code]
-    if not codes:
-        return ErroText["notData"]
-    return {"codes": codes}
+def _ttl_minutes(kind: Literal["industry", "concept"], *, is_dynamic: bool) -> int:
+    if kind == "industry":
+        return INDUSTRY_MEMBER_CACHE_MINUTES
+    return DYNAMIC_CONCEPT_MEMBER_CACHE_MINUTES if is_dynamic else CONCEPT_MEMBER_CACHE_MINUTES
 
 
-async def load_board_member_codes(bk_code: str) -> list[str] | str:
-    if bk_code in _member_mem:
-        return _member_mem[bk_code]
-    payload = await _fetch_board_member_payload(bk_code)
-    if isinstance(payload, str):
-        return payload
+def _cache_bucket(kind: Literal["industry", "concept"]) -> str:
+    return "industry-members" if kind == "industry" else "concept-members"
+
+
+async def _read_member_cache(
+    kind: Literal["industry", "concept"],
+    bk_code: str,
+) -> tuple[list[str], float] | None:
+    file_path = get_file(_cache_bucket(kind), "json", bk_code)
+    if not file_path.exists():
+        return None
+    try:
+        async with aiofiles.open(file_path, mode="r", encoding="utf-8") as f:
+            payload: object = json.loads(await f.read())
+        mtime = file_path.stat().st_mtime
+    except (OSError, json.JSONDecodeError) as error:
+        logger.warning(f"[SayuStock] 读取板块成分缓存失败 {file_path.name}: {error}")
+        return None
     codes = _codes_from_payload(payload)
     if codes is None:
-        return ErroText["notData"]
-    _member_mem[bk_code] = codes
-    return codes
+        return None
+    is_dynamic = bool(payload["is_dynamic"]) if isinstance(payload, dict) and "is_dynamic" in payload else False
+    ttl_seconds = _ttl_minutes(kind, is_dynamic=is_dynamic) * 60.0
+    age_seconds = (datetime.now() - datetime.fromtimestamp(mtime)).total_seconds()
+    if age_seconds >= ttl_seconds:
+        return None
+    return codes, min(ttl_seconds, max(ttl_seconds - age_seconds, 1.0))
 
 
-def filter_snapshot_by_codes(snap: BoardSnapshot, codes: list[str], title: str) -> BoardSnapshot | str:
+def _atomic_write_text(file_path: Path, body: str) -> None:
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=file_path.parent,
+        prefix=".members-",
+        delete=False,
+    ) as tmp:
+        staged = Path(tmp.name)
+        try:
+            tmp.write(body)
+            tmp.close()
+            staged.replace(file_path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+async def _write_member_cache(
+    kind: Literal["industry", "concept"],
+    bk_code: str,
+    codes: list[str],
+    *,
+    is_dynamic: bool,
+) -> None:
+    file_path = get_file(_cache_bucket(kind), "json", bk_code)
+    body = json.dumps({"codes": codes, "is_dynamic": is_dynamic}, ensure_ascii=False, indent=2)
+    try:
+        await asyncio.to_thread(_atomic_write_text, file_path, body)
+    except OSError as error:
+        logger.warning(f"[SayuStock] 写入板块成分缓存失败 {file_path.name}: {error}")
+
+
+async def load_board_member_codes(
+    bk_code: str,
+    *,
+    kind: Literal["industry", "concept"] = "industry",
+) -> list[str] | str:
+    """加载板块成分代码列表；优先内存与本地文件缓存，未命中走 board_members。"""
+    cache_key = (kind, bk_code)
+    now = time.monotonic()
+    if cache_key in _member_mem:
+        expires_at, cached_codes = _member_mem[cache_key]
+        if now < expires_at:
+            return cached_codes
+        del _member_mem[cache_key]
+
+    # 同板块并发冷启动只发一次远端请求并串行落盘
+    lock_key = (asyncio.get_running_loop(), kind, bk_code)
+    lock = _member_locks.setdefault(lock_key, asyncio.Lock())
+    async with lock:
+        now = time.monotonic()
+        if cache_key in _member_mem:
+            expires_at, cached_codes = _member_mem[cache_key]
+            if now < expires_at:
+                return cached_codes
+            del _member_mem[cache_key]
+
+        disk_hit = await _read_member_cache(kind, bk_code)
+        if disk_hit is not None:
+            codes, remaining = disk_hit
+            _member_mem[cache_key] = (now + remaining, codes)
+            return codes
+
+        members = await get_market().board_members(bk_code)
+        if is_market_error(members):
+            return members.message
+        codes = [code for code in members.codes if code]
+        if not codes:
+            return ErroText["notData"]
+        ttl_seconds = _ttl_minutes(kind, is_dynamic=members.is_dynamic) * 60.0
+        _member_mem[cache_key] = (time.monotonic() + ttl_seconds, codes)
+        await _write_member_cache(kind, bk_code, codes, is_dynamic=members.is_dynamic)
+        return codes
+
+
+def filter_snapshot_by_codes(
+    snap: BoardSnapshot,
+    codes: list[str],
+    title: str,
+    *,
+    kind: BoardKind | None = None,
+) -> BoardSnapshot | str:
     wanted = frozenset(codes)
     rows = tuple(row for row in snap.rows if row.code in wanted)
     if not rows:
         return ErroText["notData"]
-    return BoardSnapshot(kind=snap.kind, title=title, rows=rows)
+    return BoardSnapshot(
+        kind=kind if kind is not None else snap.kind,
+        title=title,
+        rows=rows,
+        provider=snap.provider,
+    )
 
 
 async def _iter_sector_menus(
@@ -182,13 +293,122 @@ async def _iter_sector_menus(
 ) -> AsyncIterator[tuple[str, dict[str, str] | MarketError]]:
     """按板块源链逐个取菜单。命中一份不含目标名字的菜单时，继续问下一个源。"""
     from .market.provider_registry import ConfigurableEquityMarket
+    from .market.adapters.composite import CompositeMarketData
 
     port = get_market()
-    if isinstance(port, ConfigurableEquityMarket):
-        for pid, adapter in port._chain("board"):
-            yield pid, await adapter.sector_menu(kind)
+    equity = port.equity if isinstance(port, CompositeMarketData) else port
+    if isinstance(equity, ConfigurableEquityMarket):
+        async for pid, menu in equity.iter_sector_menus(kind):
+            yield pid, menu
         return
     yield "market", await port.sector_menu(kind)
+
+
+def _a_share_exchange_symbol(code: str) -> str | None:
+    """6 位 A 股纯代码 → 交易所符号（sh/sz/bj）；B 股等非 A 股返回 None。"""
+    if len(code) != 6 or not code.isdigit():
+        return None
+    if code.startswith(("60", "68")):
+        return f"sh{code}"
+    if code.startswith(("00", "30")):
+        return f"sz{code}"
+    if code.startswith(BJ_CODE_PREFIXES):
+        return f"bj{code}"
+    return None
+
+
+def _merge_provider(primary: str | None, extra: str | None) -> str | None:
+    parts: list[str] = []
+    for raw in (primary, extra):
+        if not raw:
+            continue
+        for item in raw.split(","):
+            pid = item.strip()
+            if pid and pid not in parts:
+                parts.append(pid)
+    return ",".join(parts) if parts else None
+
+
+async def _backfill_hotmap_rows(
+    port: MarketDataPort,
+    snap: BoardSnapshot,
+    codes: list[str],
+    *,
+    label: str,
+    title: str,
+) -> tuple[BoardSnapshot, bool]:
+    """用 batch_quotes 补齐 hotmap 约 5% 加密行造成的缺失成分。
+
+    返回 (补齐后的快照, 缺口是否超过上限需回退 board)。
+    """
+    present = {row.code for row in snap.rows}
+    missing_pairs: list[tuple[str, str]] = []
+    for code in dict.fromkeys(codes):
+        if code in present:
+            continue
+        sym = _a_share_exchange_symbol(code)
+        if sym is not None:
+            missing_pairs.append((code, sym))
+    if not missing_pairs:
+        return snap, False
+    if len(missing_pairs) > _MAX_HOTMAP_BACKFILL:
+        logger.warning(f"[SayuStock] {label} {title} 热图缺口过大({len(missing_pairs)} 只)，改拉成分行情")
+        return snap, True
+
+    quotes = await port.batch_quotes([sym for _, sym in missing_pairs])
+    if is_market_error(quotes):
+        logger.warning(f"[SayuStock] {label} {title} 缺失 {len(missing_pairs)} 只成分补齐失败: {quotes.message}")
+        return snap, False
+
+    extra_rows: list[BoardRow] = []
+    provider = snap.provider
+    for code, sym in missing_pairs:
+        if sym not in quotes:
+            continue
+        q = quotes[sym]
+        if q.change_pct is None or q.market_cap is None or q.market_cap <= 0:
+            continue
+        info = chinese_stocks[code] if code in chinese_stocks else None
+        is_untraded = (
+            (q.open is None or q.open <= 0)
+            and (q.volume is None or q.volume <= 0)
+            and (q.amount is None or q.amount <= 0)
+        )
+        if is_untraded and info is None:
+            # 剔除未上市/退市占位行（如 688688 蚂蚁集团：不在上市表且零开盘零成交）
+            continue
+        name = info["name"] if info is not None else (q.symbol.name or code)
+        industry = info["industry_l1"] if info is not None else (q.industry or "-")
+        extra_rows.append(
+            BoardRow(
+                code=code,
+                name=name,
+                price=q.price,
+                change_pct=q.change_pct,
+                amount=q.amount,
+                market_cap=q.market_cap,
+                industry=industry,
+                lead_name=None,
+                lead_change_pct=None,
+            )
+        )
+        provider = _merge_provider(provider, q.provider)
+
+    if not extra_rows:
+        logger.warning(f"[SayuStock] {label} {title} 批量补齐无可用市值/涨跌幅（仍缺 {len(missing_pairs)} 只）")
+        return snap, False
+    unfilled = len(missing_pairs) - len(extra_rows)
+    if unfilled > 0:
+        logger.info(f"[SayuStock] {label} {title} 已补齐 {len(extra_rows)}/{len(missing_pairs)} 只热图缺失成分")
+    return (
+        BoardSnapshot(
+            kind=snap.kind,
+            title=snap.title,
+            rows=(*snap.rows, *extra_rows),
+            provider=provider,
+        ),
+        False,
+    )
 
 
 async def resolve_sector_match(
@@ -213,46 +433,68 @@ async def resolve_sector_match(
     return ErroText["typemap"]
 
 
-async def fetch_industry_from_hotmap(query: str) -> tuple[str, BoardSnapshot | str]:
-    """成分名单（本地或 30 天缓存）∩ 大盘 hotmap，不并发拉个股。
+async def fetch_board_from_hotmap(
+    kind: Literal["industry", "concept"],
+    query: str,
+) -> tuple[str, BoardSnapshot | str]:
+    """成分名单（本地或数据中心缓存）∩ 大盘 hotmap，不并发拉个股。
 
-    热力图失败时改用板块成分行情，避免云图只有东财一条路。
+    名单、热图失败或交集为空（如非 A 股概念 B 股）时回退板块成分行情。
     """
     port = get_market()
-    matched = await resolve_sector_match("industry", query)
+    matched = await resolve_sector_match(kind, query)
     if isinstance(matched, str):
         return query.strip(), matched
     name, bk_code = matched
-    local = local_industry_member_codes(name)
-    if local is not None:
-        codes = local
-    else:
-        loaded = await load_board_member_codes(bk_code)
+    board_kind = BoardKind.INDUSTRY if kind == "industry" else BoardKind.CONCEPT
+    label = "行业云图" if kind == "industry" else "概念云图"
+
+    codes: list[str] | None = local_industry_member_codes(name) if kind == "industry" else None
+    member_err: str | None = None
+    if codes is None:
+        loaded = await load_board_member_codes(bk_code, kind=kind)
         if isinstance(loaded, str):
-            return name, loaded
-        codes = loaded
+            member_err = loaded
+        else:
+            codes = loaded
+
+    if codes is None:
+        logger.warning(f"[SayuStock] {label}成分名单失败，改拉成分行情: {member_err}")
+        snap = await port.board(bk_code, limit=None, sort_asc=False)
+        if is_market_error(snap):
+            return name, f"{member_err}；成分行情：{snap.message}"
+        return name, replace(snap, kind=board_kind, title=name)
+
     hot = await port.hotmap()
     if is_market_error(hot):
-        logger.warning(f"[SayuStock] 行业云图热力图失败，改拉成分行情: {hot.message}")
+        logger.warning(f"[SayuStock] {label}热力图失败，改拉成分行情: {hot.message}")
         snap = await port.board(bk_code, limit=None, sort_asc=False)
         if is_market_error(snap):
             return name, f"{hot.message}；成分行情：{snap.message}"
-        return name, replace(snap, title=name)
-    return name, filter_snapshot_by_codes(hot, codes, title=name)
+        return name, replace(snap, kind=board_kind, title=name)
+
+    filtered = filter_snapshot_by_codes(hot, codes, title=name, kind=board_kind)
+    if isinstance(filtered, str):
+        # 交集为空（如 B 股等非 A 股概念）时回退板块成分行情
+        logger.warning(f"[SayuStock] {label}热力图交集为空，改拉成分行情: {name}({bk_code})")
+        snap = await port.board(bk_code, limit=None, sort_asc=False)
+        if is_market_error(snap):
+            return name, filtered if snap.code == "unsupported" else snap.message
+        return name, replace(snap, kind=board_kind, title=name)
+    filled, need_fallback = await _backfill_hotmap_rows(port, filtered, codes, label=label, title=name)
+    if need_fallback:
+        snap = await port.board(bk_code, limit=None, sort_asc=False)
+        if not is_market_error(snap):
+            return name, replace(snap, kind=board_kind, title=name)
+    return name, filled
+
+
+async def fetch_industry_from_hotmap(query: str) -> tuple[str, BoardSnapshot | str]:
+    return await fetch_board_from_hotmap("industry", query)
 
 
 async def fetch_named_board(
     kind: Literal["industry", "concept"],
     query: str,
 ) -> tuple[str, BoardSnapshot | str]:
-    if kind == "industry":
-        return await fetch_industry_from_hotmap(query)
-    port = get_market()
-    matched = await resolve_sector_match(kind, query)
-    if isinstance(matched, str):
-        return query.strip(), matched
-    name, code = matched
-    snap = await port.board(code, limit=None, sort_asc=False)
-    if is_market_error(snap):
-        return name, snap.message
-    return name, snap
+    return await fetch_board_from_hotmap(kind, query)

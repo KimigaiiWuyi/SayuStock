@@ -35,13 +35,16 @@ from SayuStock.utils.market.models import (
     RANKING_CAVEAT,
     RankRow,
     BoardRow,
+    BoardMembers,
     RankSnapshot,
     BoardSnapshot,
 )
 from SayuStock.utils.news.fallback import FallbackNews, resolve_order
 from SayuStock.utils.update_stocks import merge_industry_levels
 from SayuStock.utils.sector_resolve import (
+    CONCEPT_MEMBER_CACHE_MINUTES,
     INDUSTRY_MEMBER_CACHE_MINUTES,
+    DYNAMIC_CONCEPT_MEMBER_CACHE_MINUTES,
     match_sector_menu,
     normalize_sector_query,
     filter_snapshot_by_codes,
@@ -87,9 +90,11 @@ def test_industry_cloudmap_sector_resolution_without_bk_fetch(monkeypatch: pytes
         BoardKind.HOTMAP,
         "大盘云图",
         (_row("600585", "海螺水泥", "建筑材料"), _row("600519", "贵州茅台", "食品饮料")),
+        provider="eastmoney",
     )
-    filtered = filter_snapshot_by_codes(hotmap, ["600585"], title="水泥")
+    filtered = filter_snapshot_by_codes(hotmap, ["600585"], title="水泥", kind=BoardKind.INDUSTRY)
     assert isinstance(filtered, BoardSnapshot) and [r.code for r in filtered.rows] == ["600585"]
+    assert filtered.kind == BoardKind.INDUSTRY and filtered.provider == "eastmoney"
     cloud = build_cloudmap_render_data(
         BoardSnapshot(BoardKind.INDUSTRY, "水泥", filtered.rows), "行业云图", "水泥", layer=1
     )
@@ -112,13 +117,188 @@ def test_industry_cloudmap_sector_resolution_without_bk_fetch(monkeypatch: pytes
             self.hotmap_calls += 1
             return hotmap
 
+        async def batch_quotes(self, symbols: object) -> object:
+            from SayuStock.utils.market.errors import unsupported
+
+            _ = symbols
+            return unsupported("test stub", provider="test")
+
     fake = _MenuPort()
     monkeypatch.setattr(sector_resolve_mod, "get_market", lambda: fake)
     monkeypatch.setattr(cloudmap_data, "get_market", lambda: fake)
     result = asyncio.run(cloudmap_data.CLOUDMAP_DATA_SERVICE.fetch("行业云图", "水泥", None, None))
     assert isinstance(result.raw_data, BoardSnapshot)
     assert [r.name for r in result.raw_data.rows] == ["海螺水泥"]
+    assert result.raw_data.kind == BoardKind.INDUSTRY and result.raw_data.provider == "eastmoney"
     assert fake.board_calls == 0 and fake.hotmap_calls == 1
+
+
+def test_concept_cloudmap_hotmap_cache_and_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """概念云图走 board_members 缓存 ∩ hotmap，零并发 board()；空交集或失败回退 board()。"""
+    import os
+    import time
+
+    from SayuStock.utils.market.enums import AssetClass
+    from SayuStock.utils.market.errors import MarketError, network_error
+    from SayuStock.utils.market.models import Quote, SymbolRef
+    from SayuStock.utils.market.display import source_footer
+
+    assert CONCEPT_MEMBER_CACHE_MINUTES == 24 * 60 and DYNAMIC_CONCEPT_MEMBER_CACHE_MINUTES == 60
+    monkeypatch.setattr(sector_resolve_mod, "_member_mem", {})
+    monkeypatch.setattr(
+        sector_resolve_mod,
+        "get_file",
+        lambda market, suffix, sector=None, sp=None: tmp_path / f"{market}_{sector}_{sp}_data.{suffix}",
+    )
+
+    def _row(code: str, name: str, industry: str) -> BoardRow:
+        return BoardRow(code, name, 20.0, 2.5, 1e8, 2e11, industry, None, None)
+
+    hotmap = BoardSnapshot(
+        BoardKind.HOTMAP,
+        "大盘云图",
+        (
+            _row("300750", "宁德时代", "电力设备"),
+            _row("600519", "贵州茅台", "食品饮料"),
+            _row("600171", "上海贝岭", "电子"),
+        ),
+        provider="eastmoney",
+    )
+    b_share_snap = BoardSnapshot(
+        BoardKind.CONCEPT,
+        "BK0636",
+        (_row("900902", "市北B股", "房地产"),),
+        provider="eastmoney",
+    )
+    concept_menu = {"人工智能": "BK0800", "昨日涨停": "BK0815", "B股": "BK0636", "缺口概念": "BK9998"}
+    member_map: dict[str, BoardMembers | MarketError] = {
+        # 002063 模拟随机加密行缺口；688688 模拟未上市零成交占位行（应被跳过）
+        "BK0800": BoardMembers(
+            "BK0800", ("300750", "600171", "002063", "688688"), is_dynamic=False, provider="eastmoney"
+        ),
+        "BK0815": BoardMembers("BK0815", ("600171",), is_dynamic=True, provider="eastmoney"),
+        "BK0636": BoardMembers("BK0636", ("900902",), is_dynamic=False, provider="eastmoney"),
+        "BK9998": network_error("datacenter down", provider="eastmoney"),
+    }
+
+    class _ConceptPort:
+        def __init__(self) -> None:
+            self.member_calls: list[str] = []
+            self.board_calls: list[str] = []
+            self.batch_calls: list[list[str]] = []
+            self.hotmap_calls = 0
+
+        async def sector_menu(self, kind: Literal["industry", "concept"]) -> dict[str, str]:
+            _ = kind
+            return dict(concept_menu)
+
+        async def board_members(self, board_code: str) -> BoardMembers | MarketError:
+            self.member_calls.append(board_code)
+            return member_map[board_code]
+
+        async def board(self, code: str, *_args: object, **_kwargs: object) -> BoardSnapshot:
+            self.board_calls.append(code)
+            return b_share_snap
+
+        async def hotmap(self) -> BoardSnapshot:
+            self.hotmap_calls += 1
+            return hotmap
+
+        async def batch_quotes(self, symbols: list[str]) -> dict[str, Quote]:
+            self.batch_calls.append(list(symbols))
+            out: dict[str, Quote] = {}
+            if "sz002063" in symbols:
+                out["sz002063"] = Quote(
+                    symbol=SymbolRef("002063", "远光软件", AssetClass.EQUITY, "SZ", "0.002063"),
+                    price=6.5,
+                    open=None,
+                    high=None,
+                    low=None,
+                    prev_close=None,
+                    change_pct=3.2,
+                    change_amount=None,
+                    volume=None,
+                    amount=5e7,
+                    turnover_rate=None,
+                    pe=None,
+                    pb=None,
+                    market_cap=1.2e10,
+                    float_market_cap=None,
+                    industry=None,
+                    limit_up=None,
+                    limit_down=None,
+                    as_of=None,
+                    provider="tencent",
+                )
+            if "sh688688" in symbols:
+                out["sh688688"] = Quote(
+                    symbol=SymbolRef("688688", "蚂蚁集团", AssetClass.EQUITY, "SH", "1.688688"),
+                    price=68.8,
+                    open=0.0,
+                    high=None,
+                    low=None,
+                    prev_close=68.8,
+                    change_pct=0.0,
+                    change_amount=0.0,
+                    volume=0.0,
+                    amount=0.0,
+                    turnover_rate=None,
+                    pe=None,
+                    pb=None,
+                    market_cap=1.6e12,
+                    float_market_cap=None,
+                    industry=None,
+                    limit_up=None,
+                    limit_down=None,
+                    as_of=None,
+                    provider="tencent",
+                )
+            return out
+
+    fake = _ConceptPort()
+    monkeypatch.setattr(sector_resolve_mod, "get_market", lambda: fake)
+    monkeypatch.setattr(cloudmap_data, "get_market", lambda: fake)
+
+    # 1. 常规概念：首次拉 board_members + hotmap + 补齐缺口，零 board() 调用；二次命中缓存
+    res1 = asyncio.run(cloudmap_data.CLOUDMAP_DATA_SERVICE.fetch("概念云图", "人工智能", None, None))
+    assert isinstance(res1.raw_data, BoardSnapshot)
+    assert [r.code for r in res1.raw_data.rows] == ["300750", "600171", "002063"]
+    assert res1.raw_data.kind == BoardKind.CONCEPT and res1.raw_data.provider == "eastmoney,tencent"
+    assert source_footer(res1.raw_data.provider) == "数据来源：东方财富、腾讯财经 | SayuStock"
+    assert fake.member_calls == ["BK0800"] and fake.board_calls == [] and fake.hotmap_calls == 1
+    assert fake.batch_calls == [["sz002063", "sh688688"]]
+
+    res2 = asyncio.run(cloudmap_data.CLOUDMAP_DATA_SERVICE.fetch("概念云图", "人工智能", None, None))
+    assert isinstance(res2.raw_data, BoardSnapshot) and fake.member_calls == ["BK0800"] and fake.board_calls == []
+
+    # 2. 动态概念 60 分钟过期，静态概念 90 分钟后仍命中磁盘缓存；无缺口时不调 batch_quotes
+    batch_before = len(fake.batch_calls)
+    res_dyn = asyncio.run(cloudmap_data.CLOUDMAP_DATA_SERVICE.fetch("概念云图", "昨日涨停", None, None))
+    assert isinstance(res_dyn.raw_data, BoardSnapshot) and [r.code for r in res_dyn.raw_data.rows] == ["600171"]
+    assert res_dyn.raw_data.provider == "eastmoney" and len(fake.batch_calls) == batch_before
+    sector_resolve_mod._member_mem.clear()
+    aged = time.time() - 90 * 60
+    for code in ("BK0800", "BK0815"):
+        p = tmp_path / f"concept-members_{code}_None_data.json"
+        os.utime(p, (aged, aged))
+    asyncio.run(cloudmap_data.CLOUDMAP_DATA_SERVICE.fetch("概念云图", "人工智能", None, None))
+    asyncio.run(cloudmap_data.CLOUDMAP_DATA_SERVICE.fetch("概念云图", "昨日涨停", None, None))
+    assert fake.member_calls == ["BK0800", "BK0815", "BK0815"]
+
+    # 3. B 股（热图交集为空）与 board_members 失败均自动回退 board()
+    res_b = asyncio.run(cloudmap_data.CLOUDMAP_DATA_SERVICE.fetch("概念云图", "B股", None, None))
+    assert isinstance(res_b.raw_data, BoardSnapshot) and [r.code for r in res_b.raw_data.rows] == ["900902"]
+    assert res_b.raw_data.title == "B股" and fake.board_calls == ["BK0636"]
+
+    res_fb = asyncio.run(cloudmap_data.CLOUDMAP_DATA_SERVICE.fetch("概念云图", "缺口概念", None, None))
+    assert isinstance(res_fb.raw_data, BoardSnapshot) and fake.board_calls == ["BK0636", "BK9998"]
+
+    # 4. 本地缺表的行业同样走 board_members（零 board()）且缓存于 industry-members
+    concept_menu["未收录细分"] = "BK0800"
+    res_ind = asyncio.run(cloudmap_data.CLOUDMAP_DATA_SERVICE.fetch("行业云图", "未收录细分", None, None))
+    assert isinstance(res_ind.raw_data, BoardSnapshot) and res_ind.raw_data.kind == BoardKind.INDUSTRY
+    assert (tmp_path / "industry-members_BK0800_None_data.json").exists()
+    assert fake.board_calls == ["BK0636", "BK9998"]
 
 
 def test_update_stocks_merge_backfills_l1_without_f100_pollution() -> None:

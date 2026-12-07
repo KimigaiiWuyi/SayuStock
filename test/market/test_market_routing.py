@@ -39,6 +39,7 @@ from SayuStock.utils.market.models import (
     BreadthBar,
     KlineSeries,
     ValueSeries,
+    BoardMembers,
     RankSnapshot,
     BoardSnapshot,
     IntradaySeries,
@@ -200,6 +201,12 @@ class _StubPort:
         bkind = kind if isinstance(kind, BoardKind) else BoardKind.A_SHARE
         return BoardSnapshot(kind=bkind, title=f"{self.tag}:board", rows=())
 
+    async def board_members(self, board_code: str) -> BoardMembers | MarketError:
+        err = self._err_or_none("board_members")
+        if err is not None:
+            return err
+        return BoardMembers(board_code=board_code, codes=("600519",), is_dynamic=False)
+
     async def rank_list(
         self,
         rank_by: RankBy | str,
@@ -218,7 +225,10 @@ class _StubPort:
 
     async def sector_menu(self, kind: Literal["industry", "concept"]) -> dict[str, str] | MarketError:
         _ = kind
-        return unsupported("sector_menu", provider=self.tag)
+        err = self._err_or_none("sector_menu")
+        if err is not None:
+            return err
+        return {f"{self.tag}概念": f"gn_{self.tag}"}
 
     async def breadth(self) -> BreadthBar | MarketError:
         return unsupported("breadth", provider=self.tag)
@@ -263,8 +273,15 @@ def _patch_registry(monkeypatch: pytest.MonkeyPatch, *, include_nasdaq: bool = F
     )
     em = _StubPort("eastmoney", unsupported_ifaces=frozenset({"batch_quotes"}))
     sina = _StubPort("sina", unsupported_ifaces=em_only)
-    tencent = _StubPort("tencent", unsupported_ifaces=em_only | frozenset({"board", "rank_list"}))
-    ths = _StubPort("ths", unsupported_ifaces=em_only | frozenset({"board", "rank_list", "intraday", "batch_quotes"}))
+    tencent = _StubPort(
+        "tencent",
+        unsupported_ifaces=em_only | frozenset({"board", "board_members", "rank_list", "sector_menu"}),
+    )
+    ths = _StubPort(
+        "ths",
+        unsupported_ifaces=em_only
+        | frozenset({"board", "board_members", "rank_list", "sector_menu", "intraday", "batch_quotes"}),
+    )
     factories: dict[str, Callable[[], _StubPort]] = {
         "eastmoney": lambda: em,
         "sina": lambda: sina,
@@ -277,7 +294,18 @@ def _patch_registry(monkeypatch: pytest.MonkeyPatch, *, include_nasdaq: bool = F
             "nasdaq",
             unsupported_ifaces=em_only
             | frozenset(
-                {"quote", "batch_quotes", "intraday", "kline", "board", "rank_list", "sector_menu", "ipo_cn", "ipo_hk"}
+                {
+                    "quote",
+                    "batch_quotes",
+                    "intraday",
+                    "kline",
+                    "board",
+                    "board_members",
+                    "rank_list",
+                    "sector_menu",
+                    "ipo_cn",
+                    "ipo_hk",
+                }
             ),
         )
         factories["nasdaq"] = lambda: nasdaq
@@ -441,6 +469,21 @@ def test_provider_routing_fallback_and_short_circuit(monkeypatch: pytest.MonkeyP
         stubs["tencent"].fail_ifaces = {"batch_quotes": "network"}
         batch = await m_default.batch_quotes(["sh600519"])
         assert isinstance(batch, dict) and batch["sh600519"].symbol.exchange == "sina"
+
+        bm_em = await m_default.board_members("BK0800")
+        assert isinstance(bm_em, BoardMembers) and bm_em.provider == "eastmoney"
+        stubs["eastmoney"].fail_ifaces = {"board_members": "network"}
+        bm_sina = await m_default.board_members("gn_test")
+        assert isinstance(bm_sina, BoardMembers) and bm_sina.provider == "sina"
+
+        # iter_sector_menus 必须隔离单源未捕获异常并顺延下一源
+        stubs["eastmoney"].fail_ifaces = {"sector_menu": "raise"}
+        menus: list[tuple[str, object]] = []
+        async for pid, menu in m_default.iter_sector_menus("concept"):
+            menus.append((pid, menu))
+        assert is_market_error(menus[0][1]) and menus[0][0] == "eastmoney"
+        assert any(pid == "sina" and isinstance(m, dict) and "sina概念" in m for pid, m in menus)
+        stubs["eastmoney"].fail_ifaces = {}
 
     asyncio.run(_run())
 
@@ -745,6 +788,47 @@ def test_eastmoney_domain_fallback_and_headers(monkeypatch: pytest.MonkeyPatch) 
     assert isinstance(em_res, IntradaySeries) and em_calls == ["quote_only:1.517900", "trends:1.517900:5"]
     assert isinstance(tx_res, IntradaySeries) and tx_calls == ["fdays:sh517900"] and tx_res.ref_close == 1.661
 
+    # get_market_list(is_loop=True) 须按 data.total 精确翻页，且中途失败不得返回残缺 dict 供缓存
+    page_calls: list[str] = []
+    loop_total = 150
+    fail_page2 = False
+
+    async def _fake_clist_req(
+        _url: str,
+        _method: str = "GET",
+        *,
+        params: list[tuple[str, str]] | None = None,
+        **_kwargs: object,
+    ) -> dict[str, object] | int:
+        p = dict(params or ())
+        pn = p["pn"] if "pn" in p else "1"
+        page_calls.append(pn)
+        if pn == "1":
+            return {"data": {"total": loop_total, "diff": [{"f12": f"60{i:04d}"} for i in range(100)]}}
+        if pn == "2" and fail_page2:
+            return -400016
+        if pn == "2" and loop_total > 100:
+            return {"data": {"total": loop_total, "diff": [{"f12": f"60{i:04d}"} for i in range(100, loop_total)]}}
+        raise AssertionError(f"超出 total 页数不应继续请求 pn={pn}")
+
+    loop_req = em.EastMoneyRequester()
+    with (
+        patch.object(loop_req, "stock_request", side_effect=_fake_clist_req),
+        patch.object(em.asyncio, "sleep", _no_sleep),
+    ):
+        # 绕过文件缓存直接验证分页方法体
+        raw_loop = asyncio.run(loop_req.get_market_list.__wrapped__(loop_req, "BK9999", is_loop=True, po=1, pz=100))
+        assert isinstance(raw_loop, dict) and len(raw_loop["data"]["diff"]) == 150 and page_calls == ["1", "2"]
+        page_calls.clear()
+        loop_total = 100
+        raw_exact = asyncio.run(loop_req.get_market_list.__wrapped__(loop_req, "BK9998", is_loop=True, po=1, pz=100))
+        assert isinstance(raw_exact, dict) and len(raw_exact["data"]["diff"]) == 100 and page_calls == ["1"]
+        page_calls.clear()
+        loop_total = 250
+        fail_page2 = True
+        raw_partial = asyncio.run(loop_req.get_market_list.__wrapped__(loop_req, "BK9997", is_loop=True, po=1, pz=100))
+        assert isinstance(raw_partial, str) and "不完整" in raw_partial
+
 
 def test_market_sessions_and_holidays() -> None:
     """各市场 BJT [start, end) 开收盘边界、周末及节假日日历。"""
@@ -772,6 +856,7 @@ def test_source_label_and_footer() -> None:
     for pid in ("eastmoney", "tencent", "sina", "ths", "tiantian", "okx", "vix"):
         assert pid in PROVIDER_DISPLAY
     assert source_label("eastmoney", "tencent") == "东方财富、腾讯财经"
+    assert source_label("eastmoney,tencent") == "东方财富、腾讯财经"
     assert source_footer("sina", "sina", note="技术分析") == "数据来源：新浪财经 | SayuStock 技术分析"
     q = stamp_provider(_make_quote(), "tencent")
     assert isinstance(q, Quote) and q.provider == "tencent"

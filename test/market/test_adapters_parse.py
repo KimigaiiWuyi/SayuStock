@@ -105,7 +105,7 @@ from SayuStock.utils.market.adapters.eastmoney.parse_ipo import (
     parse_ipo_apply_payload,
     parse_ipo_clist_payload,
 )
-from SayuStock.utils.market.adapters.eastmoney.parse_board import parse_board_payload
+from SayuStock.utils.market.adapters.eastmoney.parse_board import parse_board_payload, parse_board_members_payload
 from SayuStock.utils.market.adapters.eastmoney.parse_kline import parse_kline_payload
 from SayuStock.utils.market.adapters.eastmoney.parse_quote import parse_quote_payload
 from SayuStock.utils.market.adapters.eastmoney.parse_breadth import parse_breadth_payload
@@ -206,6 +206,62 @@ def test_eastmoney_kline_board_finance_and_sort_order() -> None:
         asyncio.run(provider.rank_list(RankBy.AMOUNT, limit=20, high_first=True))
         asyncio.run(provider.rank_list(RankBy.AMOUNT, limit=20, high_first=False))
         assert [p.get("po") for p in recorded_params] == ["1", "0"]
+
+    bm_static = parse_board_members_payload(
+        {
+            "success": True,
+            "result": {
+                "pages": 1,
+                "data": [
+                    {"SECURITY_CODE": "300750", "IS_PRECISE": "1"},
+                    {"SECURITY_CODE": "600519", "IS_PRECISE": "1"},
+                    {"SECURITY_CODE": "300750", "IS_PRECISE": "1"},
+                ],
+            },
+        },
+        board_code="BK0800",
+    )
+    assert not is_market_error(bm_static) and bm_static.codes == ("300750", "600519") and not bm_static.is_dynamic
+    bm_dyn = parse_board_members_payload(
+        {"success": True, "result": {"pages": 1, "data": [{"SECURITY_CODE": "600171", "IS_PRECISE": "0"}]}},
+        board_code="BK0815",
+    )
+    assert not is_market_error(bm_dyn) and bm_dyn.codes == ("600171",) and bm_dyn.is_dynamic
+    assert is_market_error(parse_board_members_payload({"success": False, "result": None}, board_code="BK0800"))
+
+    non_bk = asyncio.run(provider.board_members("gn_hwqc"))
+    assert is_market_error(non_bk) and non_bk.code == "unsupported"
+    from SayuStock.utils.market.adapters.sina.provider import SinaMarketData
+
+    sina_inst = SinaMarketData()
+    non_sina = asyncio.run(sina_inst.board_members("BK0800"))
+    assert is_market_error(non_sina) and non_sina.code == "unsupported"
+    with patch.object(sina_inst, "board", return_value=snap):
+        sina_gn = asyncio.run(sina_inst.board_members("gn_stbk"))
+        sina_hy = asyncio.run(sina_inst.board_members("hangye_ZA01"))
+    assert not is_market_error(sina_gn) and sina_gn.is_dynamic is True and sina_gn.codes == ("600519", "000858")
+    assert not is_market_error(sina_hy) and sina_hy.is_dynamic is False
+
+    # get_hotmap [13]=流通市值(百万) [14]=总市值(百万)，须 ×1e6 换算为元以与腾讯 batch_quotes 同口径
+    from SayuStock.utils.eastmoney import EastMoneyRequester
+
+    hm_req = EastMoneyRequester()
+
+    async def _fake_hm_req(_url: str) -> dict[str, object]:
+        return {
+            "data": [
+                "0|300750|0|38|0|0|0|0|0|0|1000000|0|20580|876835|952288|0|0",
+                "U2FsdGVkX1_encrypted_row_skipped",
+            ]
+        }
+
+    with patch.object(hm_req, "stock_request", side_effect=_fake_hm_req):
+        hm_raw = asyncio.run(hm_req.get_hotmap.__wrapped__(hm_req))
+    assert isinstance(hm_raw, dict)
+    hm_snap = parse_board_payload(hm_raw, kind=BoardKind.HOTMAP, title="大盘云图")
+    assert not is_market_error(hm_snap) and len(hm_snap.rows) == 1
+    assert hm_snap.rows[0].market_cap == 952_288_000_000.0
+    assert hm_snap.rows[0].extras is not None and hm_snap.rows[0].extras.float_market_cap == 876_835_000_000.0
 
 
 def test_eastmoney_breadth_turnover_and_holiday_calendar() -> None:

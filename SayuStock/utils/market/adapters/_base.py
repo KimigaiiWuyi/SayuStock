@@ -17,6 +17,7 @@ from ..models import (
     BreadthBar,
     KlineSeries,
     ValueSeries,
+    BoardMembers,
     RankSnapshot,
     BoardSnapshot,
     IntradaySeries,
@@ -110,6 +111,10 @@ class PartialMarketData:
         sort_asc: bool = False,
     ) -> BoardSnapshot | MarketError:
         return unsupported("board 未实现", provider=self.provider_name)
+
+    async def board_members(self, board_code: str) -> BoardMembers | MarketError:
+        _ = board_code
+        return unsupported("board_members 未实现", provider=self.provider_name)
 
     async def rank_list(
         self,

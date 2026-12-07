@@ -19,6 +19,7 @@ from ...models import (
     BreadthBar,
     KlineSeries,
     ValueSeries,
+    BoardMembers,
     RankSnapshot,
     BoardSnapshot,
     IntradaySeries,
@@ -36,7 +37,7 @@ from .parse_rank import (
     parse_rank_payload,
 )
 from ....constant import ErroText, market_dict
-from .parse_board import parse_board_payload
+from .parse_board import parse_board_payload, parse_board_members_payload
 from .parse_kline import parse_kline_payload
 from .parse_quote import parse_quote_payload
 from .parse_value import parse_value_series_payload
@@ -338,6 +339,18 @@ class EastMoneyMarketData:
         if limit is not None and len(snap.rows) > limit:
             return BoardSnapshot(kind=snap.kind, title=snap.title, rows=snap.rows[:limit])
         return snap
+
+    async def board_members(self, board_code: str) -> BoardMembers | MarketError:
+        if not _is_bk_market(board_code):
+            return unsupported(f"东财不支持板块代码 {board_code}", provider=PROVIDER)
+        text = board_code.strip()
+        if len(text) >= 2 and text[0].lower() == "b" and text[1] == ":":
+            text = text[2:]
+        bk_code = text.split("+", 1)[0].upper()
+        raw = await EASTMONEY_REQUESTER.get_board_members(bk_code)
+        if isinstance(raw, str):
+            return network_error(raw, provider=PROVIDER)
+        return parse_board_members_payload(raw, board_code=bk_code)
 
     async def rank_list(
         self,

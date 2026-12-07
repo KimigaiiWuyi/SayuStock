@@ -23,11 +23,12 @@ from __future__ import annotations
 
 import time
 import asyncio
-from typing import Literal, Callable, Iterator, cast
+from typing import Literal, TypeVar, Callable, Iterator, cast
 from datetime import date
+from functools import partial
 from contextlib import contextmanager
 from contextvars import ContextVar
-from collections.abc import Sequence
+from collections.abc import Sequence, Awaitable, AsyncIterator
 
 try:
     from gsuid_core.logger import logger
@@ -46,6 +47,7 @@ from .models import (
     BreadthBar,
     KlineSeries,
     ValueSeries,
+    BoardMembers,
     RankSnapshot,
     BoardSnapshot,
     IntradaySeries,
@@ -53,6 +55,8 @@ from .models import (
     NorthboundFlow,
     FinancialSnapshot,
 )
+
+_T = TypeVar("_T")
 
 # 供应商 id → 后台选单展示名
 PROVIDER_LABELS: dict[str, str] = {
@@ -112,6 +116,7 @@ _IFACE_GROUPS: dict[str, str] = {
     "intraday": "quote",
     "kline": "kline",
     "board": "board",
+    "board_members": "board",
     "rank_list": "board",
     "sector_menu": "board",
     "breadth": "market",
@@ -309,6 +314,26 @@ class ConfigurableEquityMarket:
                 chain.append((pid, instance))
         return chain
 
+    async def _call_source(
+        self,
+        iface: str,
+        pid: str,
+        call: Callable[[], Awaitable[_T]],
+        budget: float,
+    ) -> _T | MarketError:
+        """单源调用守卫：超时与未捕获异常统一转 network 错误，保证源链顺延。"""
+        label = PROVIDER_LABELS[pid] if pid in PROVIDER_LABELS else pid
+        try:
+            return await asyncio.wait_for(call(), timeout=budget)
+        except asyncio.TimeoutError:
+            # 超时按 network 处理顺延：慢≠没有，后面的源还有机会
+            logger.warning(f"[SayuStock][行情API] {iface} 在 {label} 超时，按失败顺延")
+            return network_error(f"单源超时（>{budget:.1f}s）", provider=pid)
+        except Exception as exc:  # noqa: BLE001 - 源内部异常转 network 错误顺延，链路尽可能交付
+            err = network_error(f"{type(exc).__name__}: {exc}", provider=pid)
+            logger.warning(f"[SayuStock][行情API] {iface} 在 {label} 抛出异常（{err.message}），按失败顺延")
+            return err
+
     async def _dispatch(self, iface: str, method: str, *args: object, **kwargs: object) -> object:
         chain = self._chain(_IFACE_GROUPS.get(iface))
         if not chain:
@@ -324,18 +349,7 @@ class ConfigurableEquityMarket:
             if budget <= 0:
                 logger.warning(f"[SayuStock][行情API] {iface} 取数预算已耗尽，停止顺延")
                 break
-            try:
-                result = await asyncio.wait_for(getattr(port, method)(*args, **kwargs), timeout=budget)
-            except asyncio.TimeoutError:
-                # 超时按 network 处理顺延：慢≠没有，后面的源还有机会
-                result = network_error(f"单源超时（>{budget:.1f}s）", provider=pid)
-                logger.warning(f"[SayuStock][行情API] {iface} 在 {PROVIDER_LABELS.get(pid, pid)} 超时，按失败顺延")
-            except Exception as exc:  # noqa: BLE001 - 源内部异常转 network 错误顺延，链路尽可能交付
-                result = network_error(f"{type(exc).__name__}: {exc}", provider=pid)
-                logger.warning(
-                    f"[SayuStock][行情API] {iface} 在 {PROVIDER_LABELS.get(pid, pid)} 抛出异常"
-                    f"（{result.message}），按失败顺延"
-                )
+            result = await self._call_source(iface, pid, partial(getattr(port, method), *args, **kwargs), budget)
             if not is_market_error(result):
                 return _stamp_provider(result, pid)
             assert isinstance(result, MarketError)
@@ -416,6 +430,12 @@ class ConfigurableEquityMarket:
         result = await self._dispatch("board", "board", kind, sector=sector, limit=limit, sort_asc=sort_asc)
         return cast("BoardSnapshot | MarketError", result)
 
+    async def board_members(self, board_code: str) -> BoardMembers | MarketError:
+        result = await self._dispatch("board_members", "board_members", board_code)
+        if isinstance(result, (BoardMembers, MarketError)):
+            return result
+        return network_error("board_members 返回类型异常", provider="registry")
+
     async def rank_list(
         self,
         rank_by: RankBy | str,
@@ -433,6 +453,20 @@ class ConfigurableEquityMarket:
     async def sector_menu(self, kind: Literal["industry", "concept"]) -> dict[str, str] | MarketError:
         result = await self._dispatch("sector_menu", "sector_menu", kind)
         return cast("dict | MarketError", result)
+
+    async def iter_sector_menus(
+        self,
+        kind: Literal["industry", "concept"],
+    ) -> AsyncIterator[tuple[str, dict[str, str] | MarketError]]:
+        """按 board 源链逐源拉取菜单，复用单源超时与异常隔离语义。"""
+        chain = self._chain(_IFACE_GROUPS["sector_menu"])
+        for i, (pid, adapter) in enumerate(chain):
+            budget = _source_budget(len(chain) - i)
+            if budget <= 0:
+                logger.warning("[SayuStock][行情API] sector_menu 取数预算已耗尽，停止顺延")
+                break
+            result = await self._call_source("sector_menu", pid, partial(adapter.sector_menu, kind), budget)
+            yield pid, result
 
     async def breadth(self) -> BreadthBar | MarketError:
         result = await self._dispatch("breadth", "breadth")

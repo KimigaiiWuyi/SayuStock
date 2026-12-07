@@ -46,3 +46,14 @@ class BoardSnapshot:
     rows: tuple[BoardRow, ...]
     # 命中数据源 id（eastmoney/tencent/sina），渲染层展示真实来源
     provider: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BoardMembers:
+    """板块成分代码名单（仅代码列表，不含实时行情）。"""
+
+    board_code: str
+    codes: tuple[str, ...]
+    # 规则/动态板块（如昨日涨停、次新股、指数成分）标记为 True，缩短缓存周期
+    is_dynamic: bool = False
+    provider: str | None = None

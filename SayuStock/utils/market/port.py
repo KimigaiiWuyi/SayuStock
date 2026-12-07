@@ -15,6 +15,7 @@ from .models import (
     BreadthBar,
     KlineSeries,
     ValueSeries,
+    BoardMembers,
     RankSnapshot,
     BoardSnapshot,
     IntradaySeries,
@@ -52,6 +53,8 @@ class MarketDataPort(Protocol):
         limit: int | None = None,
         sort_asc: bool = False,
     ) -> BoardSnapshot | MarketError: ...
+
+    async def board_members(self, board_code: str) -> BoardMembers | MarketError: ...
 
     async def rank_list(
         self,

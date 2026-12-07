@@ -59,6 +59,7 @@ from ...models import (
     SymbolRef,
     BreadthBar,
     KlineSeries,
+    BoardMembers,
     RankSnapshot,
     BoardSnapshot,
     IntradaySeries,
@@ -350,6 +351,18 @@ class SinaMarketData(PartialMarketData):
         if isinstance(rows, MarketError):
             return rows
         return parse_node_board(rows, kind=board_kind, title=title, limit=limit)
+
+    async def board_members(self, board_code: str) -> BoardMembers | MarketError:
+        if not board_code.startswith(("gn_", "hangye_", "new_")):
+            return unsupported(f"新浪不支持板块代码 {board_code}", provider=PROVIDER)
+        snap = await self.board(board_code, limit=None, sort_asc=False)
+        if isinstance(snap, MarketError):
+            return snap
+        codes = tuple(dict.fromkeys(row.code for row in snap.rows if row.code))
+        if not codes:
+            return empty_error("新浪板块成分为空", provider=PROVIDER)
+        # 新浪无静态/动态概念元数据，gn_ 概念保守按动态短缓存避免 ST/融资融券过期
+        return BoardMembers(board_code=board_code, codes=codes, is_dynamic=board_code.startswith("gn_"))
 
     async def _sector_node(self, sector: str) -> str | None:
         """板块名 → 行情中心 node；概念(newFLJK) 优先，行业(newSinaHy) 次之。

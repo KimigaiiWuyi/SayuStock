@@ -2,7 +2,7 @@ import re
 import json
 import random
 import asyncio
-from typing import Any, Dict, List, Tuple, Union, Literal, Optional, TypedDict
+from typing import Any, Dict, List, Tuple, Union, Literal, Mapping, Optional, TypedDict
 
 import pandas as pd
 from yarl import URL
@@ -67,6 +67,10 @@ EastMoneyKlineCode = Literal[
 ]
 
 EASTMONEY_VALUE_URL = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+EASTMONEY_BOARD_MEMBER_URLS: Tuple[str, ...] = (
+    "https://datacenter.eastmoney.com/securities/api/data/v1/get",
+    "https://datacenter-web.eastmoney.com/api/data/v1/get",
+)
 EASTMONEY_VALUE_FIELD_MAP: Dict[EastMoneyValueType, str] = {
     "pe": "PE_TTM",
     "pb": "PB_MRQ",
@@ -991,7 +995,7 @@ class EastMoneyRequester:
             ("fid", "f3"),
             ("pn", "1"),
         ]
-        url = "http://push2.eastmoney.com/api/qt/clist/get"
+        url = "https://push2.eastmoney.com/api/qt/clist/get"
         fs = market_dict[market] if market in market_dict else market
         if fs.startswith(("bk", "BK")):
             fs = f"b:{fs}"
@@ -1002,24 +1006,56 @@ class EastMoneyRequester:
         if isinstance(resp, int):
             return f"[SayuStock] 错误代码: {resp}"
 
-        if is_loop and resp["data"] and len(resp["data"]["diff"]) >= 100:
-            stop_event = asyncio.Event()
-            pn = 2
-            tasks = []
-            params.remove(("pn", "1"))
-            params.remove(("pz", "100"))
-            params.append(("pz", str(len(resp["data"]["diff"]))))
-
-            while not stop_event.is_set():
-                for _ in range(10):
-                    page_params = params.copy()
-                    page_params.append(("pn", str(pn)))
-                    tasks.append(self._append_market_page(resp, url, page_params, stop_event))
-                    pn += 1
-                await asyncio.gather(*tasks)
-                tasks.clear()
-
-            await asyncio.gather(*tasks)
+        data = resp["data"] if "data" in resp and isinstance(resp["data"], dict) else None
+        if is_loop and data is not None and "diff" in data:
+            raw_diff = data["diff"]
+            if isinstance(raw_diff, dict):
+                data["diff"] = list(raw_diff.values())
+            if isinstance(data["diff"], list) and data["diff"]:
+                first_len = len(data["diff"])
+                raw_total = data["total"] if "total" in data else 0
+                if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool):
+                    total = int(raw_total)
+                elif isinstance(raw_total, str) and raw_total.isdigit():
+                    total = int(raw_total)
+                else:
+                    total = 0
+                if total > 0:
+                    max_pn = min((total + first_len - 1) // first_len, 60)
+                elif first_len >= pz:
+                    max_pn = 60
+                else:
+                    max_pn = 1
+                if max_pn > 1:
+                    stop_event = asyncio.Event()
+                    failed_event = asyncio.Event()
+                    base_params = [(k, v) for k, v in params if k not in ("pn", "pz")]
+                    base_params.append(("pz", str(first_len)))
+                    # 按 total 精确分页并限制每批 2 并发，避免盲目 10 并发触发 push2 风控
+                    for batch_start in range(2, max_pn + 1, 2):
+                        if stop_event.is_set():
+                            break
+                        batch_end = min(batch_start + 2, max_pn + 1)
+                        tasks = [
+                            self._append_market_page(
+                                resp,
+                                url,
+                                [*base_params, ("pn", str(pn))],
+                                stop_event,
+                                page_size=first_len,
+                                failed_event=failed_event,
+                                expect_nonempty=total > 0,
+                            )
+                            for pn in range(batch_start, batch_end)
+                        ]
+                        await asyncio.gather(*tasks)
+                    got_count = len(data["diff"])
+                    expected_complete = total > 0 and total <= max_pn * first_len
+                    if failed_event.is_set() or (expected_complete and got_count < total):
+                        # 残缺分页结果必须返回错误文本，防止 @async_file_cache 缓存半成品
+                        suffix = f"/{total}" if total > 0 else ""
+                        logger.warning(f"[SayuStock][EM] {market} 分页拉取不完整: {got_count}{suffix}")
+                        return f"[SayuStock] 行情列表分页拉取不完整（{got_count}{suffix}）"
 
         return resp
 
@@ -1029,6 +1065,10 @@ class EastMoneyRequester:
         url: str,
         params: List[Tuple[str, Any]],
         stop_event: asyncio.Event,
+        *,
+        page_size: int = 100,
+        failed_event: Optional[asyncio.Event] = None,
+        expect_nonempty: bool = False,
     ) -> None:
         """追加行情列表分页数据。
 
@@ -1037,26 +1077,100 @@ class EastMoneyRequester:
             url: 行情列表 API 地址。
             params: 当前页查询参数。
             stop_event: 停止分页拉取的异步事件。
+            page_size: 单页条数，用于判断是否已达尾页。
+            failed_event: 遇到网络/限流/畸形或提前空页时置位，防止缓存残缺结果。
+            expect_nonempty: 已知 total 覆盖当前页时，空页也视为异常截断。
 
         Returns:
             无返回值；分页数据会直接追加到 `resp`。
         """
         if stop_event.is_set():
             return
-        await asyncio.sleep(random.uniform(0.4, 0.9))
+        await asyncio.sleep(random.uniform(0.35, 0.7))
+        if stop_event.is_set():
+            return
         resp2 = await self.stock_request(url, params=params)
         if isinstance(resp2, int):
+            if failed_event is not None:
+                failed_event.set()
             stop_event.set()
             return
 
-        if "code" not in resp2 and resp2["data"]:
-            resp["data"]["diff"].extend(resp2["data"]["diff"])
-            if len(resp2["data"]["diff"]) < 100:
+        data2 = resp2["data"] if "code" not in resp2 and "data" in resp2 and isinstance(resp2["data"], dict) else None
+        if data2 is None or "diff" not in data2:
+            if failed_event is not None:
+                failed_event.set()
+            stop_event.set()
+            return
+        raw_chunk = data2["diff"]
+        chunk = list(raw_chunk.values()) if isinstance(raw_chunk, dict) else raw_chunk
+        if not isinstance(chunk, list):
+            if failed_event is not None:
+                failed_event.set()
+            stop_event.set()
+            return
+        if chunk:
+            resp["data"]["diff"].extend(chunk)
+            if len(chunk) < page_size:
                 stop_event.set()
             return
+        if expect_nonempty and failed_event is not None:
+            failed_event.set()
         stop_event.set()
 
-    @async_file_cache(market="大盘云图", sector="大盘云图", suffix="json", minutes=5)
+    async def get_board_members(self, bk_code: str) -> Mapping[str, object] | str:
+        """经东财数据中心单请求拉取板块成分代码（不走 push2 clist）。"""
+        code = bk_code.strip()
+        if len(code) >= 2 and code[0].lower() == "b" and code[1] == ":":
+            code = code[2:]
+        code = code.split("+", 1)[0].upper()
+
+        async def _fetch_page(page: int) -> dict[str, object] | int:
+            params: dict[str, str] = {
+                "reportName": "RPT_F10_CORETHEME_BOARDTYPE",
+                "columns": "SECURITY_CODE,IS_PRECISE",
+                "filter": f'(NEW_BOARD_CODE="{code}")',
+                "pageNumber": str(page),
+                "pageSize": "5000",
+                "source": "HSF10",
+                "client": "PC",
+            }
+            last_err: dict[str, object] | int = -999
+            for req_url in EASTMONEY_BOARD_MEMBER_URLS:
+                resp = await self.stock_request(req_url, "GET", params=params)
+                if isinstance(resp, int):
+                    last_err = resp
+                    continue
+                if "result" not in resp:
+                    last_err = resp
+                    continue
+                return resp
+            return last_err
+
+        first = await _fetch_page(1)
+        if isinstance(first, int):
+            return f"[SayuStock] 板块成分请求错误: {first}"
+        result = first["result"] if "result" in first and isinstance(first["result"], dict) else None
+        if result is None:
+            return first
+        raw_pages = result["pages"] if "pages" in result else 1
+        pages = int(raw_pages) if isinstance(raw_pages, (int, float)) and not isinstance(raw_pages, bool) else 1
+        rows = result["data"] if "data" in result and isinstance(result["data"], list) else None
+        if rows is None or pages <= 1:
+            return first
+        # 常规板块单页 5000 即可全量覆盖，仅超 5000 成分时顺序翻页
+        merged: list[object] = list(rows)
+        for pn in range(2, min(pages, 5) + 1):
+            more = await _fetch_page(pn)
+            if isinstance(more, int):
+                return f"[SayuStock] 板块成分第{pn}页请求错误: {more}"
+            more_res = more["result"] if "result" in more and isinstance(more["result"], dict) else None
+            if more_res is None or "data" not in more_res or not isinstance(more_res["data"], list):
+                return f"[SayuStock] 板块成分第{pn}页数据异常"
+            merged.extend(more_res["data"])
+        return {**first, "result": {**result, "data": merged}}
+
+    @async_file_cache(market="大盘云图", sector="大盘云图", suffix="json", sp="v2", minutes=5)
     async def get_hotmap(self) -> Union[Dict[str, Any], str]:
         """获取东方财富股票热力图原始数据并转换为云图结构。
 
@@ -1092,13 +1206,19 @@ class EastMoneyRequester:
             else:
                 name = code
                 industry_l1 = code
+            # getquotedata [13]=流通市值(百万), [14]=总市值(百万)，统一换算为元对齐 clist/腾讯
+            float_cap = float(data_items[13]) * 1_000_000 if data_items[13] != "-" else 0
+            total_cap = (
+                float(data_items[14]) * 1_000_000 if len(data_items) > 14 and data_items[14] != "-" else float_cap
+            )
             diff = {
                 "f2": float(data_items[12]) / 100 if data_items[12] != "-" else 0,
                 "f3": float(data_items[3]) / 100 if data_items[3] != "-" else 0,
                 "f6": float(data_items[10]) if data_items[10] != "-" else 0,
                 "f12": code,
                 "f14": name,
-                "f20": float(data_items[13]) * 100000 if data_items[13] != "-" else 0,
+                "f20": total_cap,
+                "f21": float_cap,
                 "f100": industry_l1,
             }
             result["data"]["diff"].append(diff)

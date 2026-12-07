@@ -12,6 +12,7 @@ from .models import (
     BreadthBar,
     KlineSeries,
     ValueSeries,
+    BoardMembers,
     RankSnapshot,
     BoardSnapshot,
     IntradaySeries,
@@ -36,6 +37,7 @@ _STAMPABLE = (
     Quote,
     KlineSeries,
     IntradaySeries,
+    BoardMembers,
     BoardSnapshot,
     RankSnapshot,
     ValueSeries,
@@ -73,12 +75,16 @@ def source_label(*providers: str | None) -> str:
     无任何来源信息时回退「东方财富」（历史口径）。
     """
     labels: list[str] = []
-    for pid in providers:
-        if not pid:
+    for raw in providers:
+        if not raw:
             continue
-        label = PROVIDER_DISPLAY.get(pid, pid)
-        if label not in labels:
-            labels.append(label)
+        for part in raw.split(","):
+            pid = part.strip()
+            if not pid:
+                continue
+            label = PROVIDER_DISPLAY[pid] if pid in PROVIDER_DISPLAY else pid
+            if label not in labels:
+                labels.append(label)
     if not labels:
         return PROVIDER_DISPLAY["eastmoney"]
     return "、".join(labels)

@@ -35,8 +35,8 @@ Core 的帮助和 Markdown 渲染仍归 Core，不能把整个 Core UI 复制进
 | 请求 | 数据合同 |
 |---|---|
 | 大盘云图 | `hotmap`；带筛选时 `board(sector)` |
-| 行业云图 | 申万三级成分 ∩ `hotmap()`，缺表才用原 BK 缓存 |
-| 概念云图 | `sector_menu("concept")` + `board` |
+| 行业云图 | 申万三级成分 ∩ `hotmap()` + `batch_quotes` 补缺，缺表走 `board_members` 30 天缓存 |
+| 概念云图 | `sector_menu("concept")` + `board_members` 缓存 ∩ `hotmap()` + `batch_quotes` 补缺，异常回退 `board` |
 | `single-stock-kline-*` | `kline` + 原 `KlinePeriod` |
 | `compare-stock` | 多标的 `kline(D1_YEAR)`，默认约一年 |
 | `single-stock` | `intraday`，名称含「(板块)」时展开成分股 |

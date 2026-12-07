@@ -6,7 +6,7 @@ from typing import Mapping, Sequence
 
 from ...enums import BoardKind
 from ...errors import MarketError, empty_error, parse_error
-from ...models import BoardRow, BoardExtras, BoardSnapshot
+from ...models import BoardRow, BoardExtras, BoardMembers, BoardSnapshot
 from .json_util import opt_int, opt_str, opt_float, as_mapping, require_mapping
 from .map_fields import PROVIDER, BOARD_FIELD
 
@@ -90,3 +90,37 @@ def parse_board_payload(
     if not rows:
         return empty_error("board 行为空", provider=PROVIDER)
     return BoardSnapshot(kind=kind, title=title, rows=tuple(rows))
+
+
+def parse_board_members_payload(
+    payload: object,
+    *,
+    board_code: str,
+) -> BoardMembers | MarketError:
+    """数据中心 RPT_F10_CORETHEME_BOARDTYPE 响应 → BoardMembers。"""
+    root = as_mapping(payload)
+    if root is None:
+        return parse_error("board_members payload 非对象", provider=PROVIDER)
+    result = require_mapping(root, "result")
+    if result is None:
+        return empty_error("board_members result 为空", provider=PROVIDER)
+    if "data" not in result or not isinstance(result["data"], list):
+        return empty_error("board_members data 为空", provider=PROVIDER)
+    codes: list[str] = []
+    seen: set[str] = set()
+    has_precise = False
+    for raw_row in result["data"]:
+        row = as_mapping(raw_row)
+        if row is None:
+            continue
+        code = opt_str(row, "SECURITY_CODE")
+        if code is None:
+            continue
+        if opt_str(row, "IS_PRECISE") == "1":
+            has_precise = True
+        if code not in seen:
+            seen.add(code)
+            codes.append(code)
+    if not codes:
+        return empty_error("board_members 成分为空", provider=PROVIDER)
+    return BoardMembers(board_code=board_code, codes=tuple(codes), is_dynamic=not has_precise)

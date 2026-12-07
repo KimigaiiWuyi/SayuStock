@@ -2,7 +2,7 @@
 
 from .ipo import IpoEvent
 from .rank import RANKING_CAVEAT, RankRow, RankSnapshot
-from .board import BoardRow, BoardExtras, BoardSnapshot
+from .board import BoardRow, BoardExtras, BoardMembers, BoardSnapshot
 from .quote import Quote
 from .stats import (
     BREADTH_BANDS,
@@ -24,6 +24,7 @@ __all__ = [
     "BREADTH_DIRECTION",
     "Bar",
     "BoardExtras",
+    "BoardMembers",
     "BoardRow",
     "BoardSnapshot",
     "BreadthBar",
