@@ -18,7 +18,7 @@
 {% macro quote_row(row) %}
 <div class="row bar {{ row.tone }}"{% if row.bg %} style="background: {{ row.bg }}"{% endif %}>
   <div class="column q-identity">
-    <div class="row q-name-row"><b class="q-name">{{ row.name }}</b>{% if row.market %}<span class="q-market">{{ row.market }}</span>{% endif %}</div>
+    <div class="row q-name-row"><b class="q-name">{{ row.name }}</b>{% if row.market %}<span class="q-market">{{ row.market }}</span>{% endif %}{% if row.ext_label %}<span class="q-ext-badge {{ row.ext_tone }} number">{{ row.ext_label }}{% if row.ext_change %} {{ row.ext_change }}{% endif %}</span>{% endif %}</div>
     <div class="row q-subrow">
       {% if row.weight %}<span class="q-weight-badge number">占比 {{ row.weight }}</span>{% endif %}
       {% if row.price %}<span class="q-inline-price number">{% if not row.move %}现价 {% endif %}<b>{{ row.price }}</b>{% if row.move %} <span class="q-inline-move {{ row.tone }}">{{ row.move }}</span>{% endif %}</span>{% endif %}

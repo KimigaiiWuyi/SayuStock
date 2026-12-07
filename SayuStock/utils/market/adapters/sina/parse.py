@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import calendar
 from typing import Mapping, Sequence
 from decimal import ROUND_HALF_UP, Decimal
 from datetime import date, datetime
@@ -28,6 +30,8 @@ from ...models import (
     IntradaySeries,
     MarketTurnover,
 )
+from ...models.quote import ExtSession
+from ....market_holidays import us_extended_trade_day_et
 
 try:  # 美股分钟时间戳为美东时间，转北京时间对齐东财口径；缺 tzdata 时退化为原样
     from zoneinfo import ZoneInfo
@@ -457,13 +461,104 @@ def parse_hq_line_commodity(line: str, *, symbol: SymbolRef) -> Quote | MarketEr
     )
 
 
+_ET_CLOCK_RE = re.compile(r"(\d{1,2}):(\d{2})\s*(AM|PM)\b", re.IGNORECASE)
+_ET_STAMP_RE = re.compile(
+    r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\s+(\d{1,2}):(\d{2})\s*(AM|PM)\b",
+    re.IGNORECASE,
+)
+_EN_MONTHS: dict[str, int] = {
+    "JAN": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8,
+    "SEP": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12,
+}
+
+
+def _clock_to_24h(hour: int, minute: int, meridiem: str) -> tuple[int, int] | None:
+    if not (1 <= hour <= 12 and 0 <= minute < 60):
+        return None
+    h = 0 if hour == 12 else hour
+    if meridiem.upper() == "PM":
+        h += 12
+    return h, minute
+
+
+def _parse_us_et_stamp(et_stamp: str | None, *, year: int) -> datetime | None:
+    if not et_stamp:
+        return None
+    match = _ET_STAMP_RE.search(et_stamp)
+    if match is None:
+        return None
+    month = _EN_MONTHS[match.group(1).upper()]
+    day = int(match.group(2))
+    if not (1 <= day <= calendar.monthrange(year, month)[1]):
+        return None
+    clock = _clock_to_24h(int(match.group(3)), int(match.group(4)), match.group(5))
+    if clock is None:
+        return None
+    return datetime(year, month, day, clock[0], clock[1])
+
+
+def _parse_us_ext_session(
+    et_stamp: str | None,
+    *,
+    reg_stamp: str | None = None,
+    year_hint: str | None = None,
+) -> ExtSession | None:
+    """新浪美股扩展时段美东时间串（如 'Dec 07 02:38AM EST'）→ 夜盘/盘前/盘后。"""
+    if not et_stamp:
+        return None
+    match = _ET_CLOCK_RE.search(et_stamp)
+    if match is None:
+        return None
+    clock = _clock_to_24h(int(match.group(1)), int(match.group(2)), match.group(3))
+    if clock is None:
+        return None
+    mins = clock[0] * 60 + clock[1]
+    session: ExtSession
+    if 4 * 60 <= mins < 9 * 60 + 30:
+        session = "盘前"
+    elif 16 * 60 <= mins <= 20 * 60:
+        session = "盘后"
+    elif mins > 20 * 60 or mins < 4 * 60:
+        session = "夜盘"
+    else:
+        return None
+
+    year = int(year_hint) if year_hint and len(year_hint) == 4 and year_hint.isdigit() else 2024
+    ext_dt = _parse_us_et_stamp(et_stamp, year=year)
+    reg_dt = _parse_us_et_stamp(reg_stamp, year=year)
+    if ext_dt is not None and reg_dt is not None:
+        # 跨年（Dec 31 ↔ Jan 02）时较晚月份实为上一年
+        if (reg_dt - ext_dt).days > 180:
+            reg_dt = reg_dt.replace(year=reg_dt.year - 1)
+        elif (ext_dt - reg_dt).days > 180:
+            ext_dt = ext_dt.replace(year=ext_dt.year - 1)
+        if reg_dt >= ext_dt:
+            # 16:00–16:15 收盘集合竞价补单可能晚于首笔盘后成交，此时保留盘后
+            closing_print = (
+                session == "盘后" and ext_dt.date() == reg_dt.date() and reg_dt.hour == 16 and reg_dt.minute <= 15
+            )
+            if not closing_print:
+                return None
+    return session
+
+
 def parse_hq_line_us(line: str, *, symbol: SymbolRef) -> Quote | MarketError:
     """hq.sinajs.cn 美股 gb_ CSV → Quote。
 
     列序（与 A 股完全不同）：0 名称, 1 现价, 2 涨跌%, 4 涨跌, 5 今开,
     6 最高, 7 最低, 8 52周高, 9 52周低, 10 量(股), 12 总市值(美元),
-    19 股本, 24/25 美东时间串, 26 昨收, 30 成交额(美元)。
-    量额单位与东财美股口径一致（股/美元），不做换算。
+    19 股本, 21/22/23/24 延展时段价/涨跌%/涨跌额/美东时间, 25 常规美东时间,
+    26 昨收, 30 成交额(美元)。量额单位与东财美股口径一致（股/美元），不做换算。
     """
     parts = line.split(",")
     if len(parts) < 27:
@@ -482,6 +577,14 @@ def parse_hq_line_us(line: str, *, symbol: SymbolRef) -> Quote | MarketError:
         change_pct = round((price - prev_close) / prev_close * 100, 3)
     if change_pct is None:
         change_pct = _f(parts, 2)
+    ext_price = _f(parts, 21)
+    ext_session = (
+        _parse_us_ext_session(_s(parts, 24), reg_stamp=_s(parts, 25), year_hint=_s(parts, 29))
+        if ext_price is not None and ext_price > 0.0
+        else None
+    )
+    ext_change_pct = _f(parts, 22) if ext_session is not None else None
+    ext_change_amount = _f(parts, 23) if ext_session is not None else None
     return Quote(
         symbol=SymbolRef(
             code=symbol.code,
@@ -510,6 +613,10 @@ def parse_hq_line_us(line: str, *, symbol: SymbolRef) -> Quote | MarketError:
         limit_down=None,
         # 东财主源美股 Quote 也不带 as_of；新浪美股时间为美东串，保持一致置空
         as_of=None,
+        ext_session=ext_session,
+        ext_price=ext_price if ext_session is not None else None,
+        ext_change_pct=ext_change_pct,
+        ext_change_amount=ext_change_amount,
     )
 
 
@@ -745,11 +852,11 @@ def parse_us_mink_intraday(
         parsed.append((ts, bar))
     if not parsed:
         return unsupported("新浪该美股标的无分时数据", provider=PROVIDER)
-    last_day = parsed[-1][0].date()
+    last_day = us_extended_trade_day_et(parsed[-1][0], end_inclusive=True)
     if (today - last_day).days > _US_INTRADAY_MAX_AGE_DAYS:
         # 数据停更（如 OTC/指数停在 2020 年），不是当日分时
         return unsupported(f"新浪该美股标的无近期分时数据（末点 {last_day}）", provider=PROVIDER)
-    session = [bar for ts, bar in parsed if ts.date() == last_day]
+    session = [bar for ts, bar in parsed if us_extended_trade_day_et(ts, end_inclusive=True) == last_day]
     points: list[IntradayPoint] = []
     open_px: float | None = None
     day_high: float | None = None

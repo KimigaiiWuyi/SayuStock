@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from functools import lru_cache
 from collections.abc import Iterable
@@ -33,6 +33,7 @@ _MARKET_CAL: dict[Market, str] = {
     Market.SPOT: "CN",
     Market.HK_STOCK: "HK",
     Market.US_STOCK: "US",
+    Market.US_INDEX: "US",
     Market.US_FUTURE: "US",
     Market.US_BOND: "US_FED",
     Market.COMMODITY: "US",
@@ -57,6 +58,7 @@ def holiday_local_date(market: Market, now_bjt: datetime) -> date:
     aware = _as_bjt(now_bjt)
     if market in {
         Market.US_STOCK,
+        Market.US_INDEX,
         Market.US_FUTURE,
         Market.US_BOND,
         Market.COMMODITY,
@@ -132,3 +134,19 @@ def is_market_holiday(market: Market, now_bjt: datetime) -> bool:
         if bjt_d != local and _date_is_holiday(market, bjt_d):
             return True
     return False
+
+
+def us_extended_trade_day_et(ts_et: datetime, *, end_inclusive: bool = False) -> date:
+    """美东时刻对应的 23/5 交易日；end_inclusive 时 20:00:00 仍归当日盘后。"""
+    after_cut = (ts_et.hour, ts_et.minute, ts_et.second) > (20, 0, 0) if end_inclusive else ts_et.hour >= 20
+    return ts_et.date() + timedelta(days=1) if after_cut else ts_et.date()
+
+
+def us_extended_trade_day(now_bjt: datetime) -> date:
+    """美股 23/5 交易日：美东 20:00 起归属次日交易日。"""
+    return us_extended_trade_day_et(_as_bjt(now_bjt).astimezone(_NY))
+
+
+def is_us_stock_trading_day(day: date) -> bool:
+    """该美东日期是否为美股交易日（不含周末与 NYSE 节假日）。"""
+    return day.weekday() < 5 and not _date_is_holiday(Market.US_STOCK, day)

@@ -30,6 +30,17 @@ QUOTE_FIELD = {
     "limit_up": "f51",
     "limit_down": "f52",
     "sec_type_flag": "f107",  # 90=板块
+    "trade_status": "f292",  # 2=盘中 5=休市 11=盘前 12=盘后
+    "pre_price": "f482",
+    "pre_change_pct": "f483",
+    "pre_change_amount": "f484",
+    "after_price": "f486",
+    "after_change_pct": "f487",
+    "after_change_amount": "f488",
+    "night_price": "f821",
+    "night_change_amount": "f822",
+    "night_change_pct": "f823",
+    "night_status": "f824",  # 2=夜盘交易中
 }
 
 # clist / hotmap 列表行

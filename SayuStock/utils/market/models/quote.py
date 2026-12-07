@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Literal
 from datetime import datetime
 from dataclasses import dataclass
 
 from .symbol import SymbolRef
+
+ExtSession = Literal["夜盘", "盘前", "盘后"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,3 +36,8 @@ class Quote:
     as_of: datetime | None
     # sourceBy：命中数据源 id。渲染层用它画图角，已有值不覆盖。
     provider: str | None = None
+    # 美股延展时段（夜盘 / 盘前 / 盘后）报价；常规盘或无延展数据时均为 None
+    ext_session: ExtSession | None = None
+    ext_price: float | None = None
+    ext_change_pct: float | None = None
+    ext_change_amount: float | None = None

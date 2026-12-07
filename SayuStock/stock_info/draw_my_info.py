@@ -130,8 +130,13 @@ def _ai_return_my_stock(total: int, quotes: list[tuple[Quote, str]], failures: l
                 change = f"{quote.change_pct:+.2f}%" if quote.change_pct is not None else "暂无数据"
                 amount = number_to_chinese(quote.amount) if quote.amount is not None else "暂无数据"
                 turnover = f"{quote.turnover_rate:.2f}%" if quote.turnover_rate is not None else "暂无数据"
+                ext_part = ""
+                if quote.ext_session and quote.ext_price is not None:
+                    ext_chg = f" {quote.ext_change_pct:+.2f}%" if quote.ext_change_pct is not None else ""
+                    ext_part = f" [{quote.ext_session} {quote.ext_price}{ext_chg}]"
                 lines.append(
-                    f"  {quote.symbol.name}({code}): 最新价 {quote.price} {change} 换手率 {turnover} 成交额 {amount}"
+                    f"  {quote.symbol.name}({code}): 最新价 {quote.price} {change}{ext_part} "
+                    f"换手率 {turnover} 成交额 {amount}"
                 )
         ai_return("\n".join(lines))
     except Exception as error:

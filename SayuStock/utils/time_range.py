@@ -10,7 +10,8 @@ class Market(Enum):
 
     A_SHARE = auto()
     HK_STOCK = auto()
-    US_STOCK = auto()
+    US_STOCK = auto()  # 美股个股/ETF：常规 9:30–16:00 ET，23/5 延展 20:00–20:00 ET
+    US_INDEX = auto()  # 美股指数（SPX/NDX/DJIA/RUT/VIX）：仅常规 9:30–16:00 ET
     US_FUTURE = auto()  # 美国期货（如 nq、es）
     CN_FUTURE_DAY = auto()  # 中国日盘期货（通用）
     CN_FUTURE_NIGHT = auto()  # 中国夜盘期货（通用，如金属、能源）
@@ -25,7 +26,7 @@ class Market(Enum):
     CRYPTO = auto()  # 加密货币
     FX = auto()  # 外汇 24×5（周日美东 17:00 开，周五美东 17:00 收）
     # —— 东方财富 PREFIX 100 开头的全球指数（按各自主市场时段）——
-    # 备注：美股指数（道琼/纳指/标普）复用 US_STOCK；恒生指数复用 HK_STOCK
+    # 备注：美股指数使用 US_INDEX（仅常规盘）；恒生指数复用 HK_STOCK
     KR_STOCK = auto()  # 韩股个股（东财 PREFIX 177，如 177.005930 三星电子）
     KR_INDEX = auto()  # 韩国交易所指数（KOSPI/KOSPI200）
     JP_INDEX = auto()  # 日本交易所指数（日经225 等）
@@ -113,22 +114,40 @@ _FIXED_SESSIONS: Dict[Market, List[Tuple[str, str]]] = {
 
 
 def _dst_varying_sessions(dst: bool) -> Dict[Market, List[Tuple[str, str]]]:
-    """随美国夏令时变化的 BJT 时段。"""
-    us_eq = [("21:30", "04:00") if dst else ("22:30", "05:00")]
+    """随美国夏令时变化的 BJT 常规主时段。"""
+    us_regular = [("21:30", "04:00") if dst else ("22:30", "05:00")]
     # CME 日维护约 16:00–17:00 ET → 夏 06:00–次日 05:00 / 冬 07:00–次日 06:00
     us_fut = [("06:00", "05:00") if dst else ("07:00", "06:00")]
     return {
-        Market.US_STOCK: us_eq,
-        Market.LATAM_INDEX: us_eq,
+        Market.US_STOCK: us_regular,
+        Market.US_INDEX: us_regular,
+        Market.LATAM_INDEX: us_regular,
         Market.US_FUTURE: us_fut,
         Market.COMMODITY: us_fut,
         # 美债现金/收益率电子盘接近 23×5，与 CME 国债期货同一维护窗口
         Market.US_BOND: us_fut,
         Market.COMMODITY_SPOT: [("06:00", "05:15") if dst else ("07:00", "06:15")],
         Market.FX: [("05:00", "04:59") if dst else ("06:00", "05:59")],
-        Market.CA_INDEX: us_eq,
+        Market.CA_INDEX: us_regular,
         Market.EU_INDEX: [("15:00", "23:30") if dst else ("16:00", "00:30")],
     }
+
+
+def get_extended_sessions(
+    market: Market,
+    now_bjt: Optional[datetime.datetime] = None,
+) -> List[Tuple[str, str]]:
+    """返回美股 23/5 的非常规盘 BJT 时段（夜盘/盘前 + 盘后）；无延展制度返回空列表。
+
+    东财 23/5 在交易所夜盘前接入 BlueOcean 20:00–21:00 ET 报价，因此覆盖为
+    美东 20:00–次日 20:00；常规 9:30–16:00 ET 不记入这里的延展盘时段。
+    """
+    if market == Market.US_STOCK:
+        dst = is_us_daylight_saving(now_bjt)
+        regular_start, regular_end = _dst_varying_sessions(dst)[Market.US_STOCK][0]
+        ext_edge = "08:00" if dst else "09:00"
+        return [(ext_edge, regular_start), (regular_end, ext_edge)]
+    return []
 
 
 def get_market_sessions(
@@ -271,9 +290,9 @@ def _parse_em_code(code: str) -> Market:
             # 港股：HSI (恒生指数)、HSCEI (恒生中国企业指数)，复用港股时段
             if mc in {"HSI", "HSCEI", "HSTECH"}:
                 return Market.HK_STOCK
-            # 美国指数：DJIA / NDX / SPX / RUT / VIX，复用美股时段
+            # 美国指数：DJIA / NDX / SPX / RUT / VIX，仅常规美股时段（无 23h 夜盘）
             if mc in {"DJIA", "NDX", "SPX", "RUT", "VIX"}:
-                return Market.US_STOCK
+                return Market.US_INDEX
             if mc == "UDI":
                 return Market.FX
             # 加拿大
@@ -285,8 +304,8 @@ def _parse_em_code(code: str) -> Market:
             # 欧洲
             if mc in {"SXXP", "SX5E", "FTSE", "FCHI", "GDAXI", "CAC40", "DAX30", "STOXX50E", "STOXX600"}:
                 return Market.EU_INDEX
-            # 未识别的 100.* 指数默认按美股时段处理（可能是个别未列出代码）
-            return Market.US_STOCK
+            # 未识别的 100.* 指数默认按美股指数常规时段处理
+            return Market.US_INDEX
 
     # 无前缀的纯数字代码
     if code.isdigit():
@@ -406,6 +425,13 @@ def get_trading_datetimes(code: Optional[str] = None) -> List[str]:
     return [item.strftime("%Y-%m-%d %H:%M") for item in _generate_datetime_array(sessions)]
 
 
+def _us_stock_session_anchor_date(now_bjt: datetime.datetime) -> datetime.date:
+    """美股 23/5 交易日锚定日（美东 20:00 切日，不向未来跳日）。"""
+    from .market_holidays import us_extended_trade_day
+
+    return us_extended_trade_day(now_bjt)
+
+
 def get_session_anchor_date(
     code: Optional[str] = None,
     now_bjt: Optional[datetime.datetime] = None,
@@ -413,11 +439,13 @@ def get_session_anchor_date(
     """返回「当前/最近一个交易时段」在 BJT 下的起始自然日。
 
     跨天时段（如美股 21:30-04:00、美期 06:00-次日 05:00）在过了 0 点后，
-    会话其实是**昨天**开盘的；若仍用 today 作 base，会把已发生的
-    06:00-17:00 数据错误地映射到「次日」。
+    会话其实是**昨天**开盘的；美股个股另按 23/5 延展交易日归属，
+    盘后 16:00–20:00 ET 仍属于同一交易日。
     """
     now_bjt = as_naive_bjt(now_bjt)
     market = _market_of_code(code)
+    if market == Market.US_STOCK:
+        return _us_stock_session_anchor_date(now_bjt)
     sessions = get_market_sessions(market, now_bjt)
     current_time = now_bjt.time()
     today = now_bjt.date()
@@ -482,6 +510,23 @@ def is_market_active_now(
     if weekday == 5:
         return _in_overnight_tail(current, sessions) and _time_in_sessions(current, sessions, end_closed=False)
     return _time_in_sessions(current, sessions, end_closed=False)
+
+
+def is_extended_session_active(
+    market: Market,
+    now_bjt: Optional[datetime.datetime] = None,
+) -> bool:
+    """判断当前是否处于延展交易时段（夜盘 / 盘前 / 盘后，不含常规盘）。"""
+    if market != Market.US_STOCK:
+        return False
+    now_bjt = as_naive_bjt(now_bjt)
+    ny = now_bjt.replace(tzinfo=_BJT).astimezone(_NY)
+    mins = ny.hour * 60 + ny.minute
+    if 9 * 60 + 30 <= mins < 16 * 60:
+        return False
+    from .market_holidays import us_extended_trade_day, is_us_stock_trading_day
+
+    return is_us_stock_trading_day(us_extended_trade_day(now_bjt))
 
 
 def _time_in_sessions(

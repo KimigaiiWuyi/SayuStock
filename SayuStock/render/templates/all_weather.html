@@ -21,12 +21,15 @@ body {
 .tcol { width: 40px; flex: none; padding-top: 16px; }
 .tname { height: 44px; font-size: 14px; font-weight: 630; line-height: 44px; }
 .tname.on { text-shadow: 0 0 8px currentColor; }
+.tname.ext { opacity: 0.78; }
 .tname.off { color: #4b5568; font-weight: 400; }
 .tplot { flex: 1; position: relative; padding-top: 16px; }
 .vline { position: absolute; top: 16px; height: 308px; width: 1px; border-left: 1px dashed #3a4258; }
 .track { position: relative; height: 44px; }
 .tbar { position: absolute; top: 16px; height: 12px; border-radius: 6px; box-sizing: border-box; }
+.tbar-ext { position: absolute; top: 18px; height: 8px; border-radius: 4px; box-sizing: border-box; background-clip: padding-box; }
 .track.on .tbar { height: 16px; top: 14px; }
+.track.ext .tbar-ext { height: 10px; top: 17px; }
 .now-line { position: absolute; top: 2px; height: 322px; width: 2px; background: #fde68a; z-index: 3; }
 .now-dot { position: absolute; left: -4px; top: 0; width: 10px; height: 10px; border-radius: 5px; background: #fde68a; }
 .now-cap { position: absolute; left: 8px; top: -1px; font-size: 12px; font-weight: 630; color: #fde68a; white-space: nowrap; }
@@ -70,12 +73,15 @@ body {
     <div class="topbar"><div class="top-l"></div><div class="top-r"></div></div>
     <div class="gantt">
       <div class="tcol">
-        {% for track in tracks %}<div class="tname {{ 'on' if track.active else 'off' }}"{% if track.active %} style="color:{{ track.color }}"{% endif %}>{{ track.name }}</div>{% endfor %}
+        {% for track in tracks %}<div class="tname {{ 'on' if track.active else ('ext' if track.ext_active else 'off') }}"{% if track.active or track.ext_active %} style="color:{{ track.color }}"{% endif %}>{{ track.name }}</div>{% endfor %}
       </div>
       <div class="tplot">
         {% for left in vlines %}<div class="vline" style="left:{{ '%.2f' | format(left) }}%"></div>{% endfor %}
         {% for track in tracks %}
-        <div class="track {{ 'on' if track.active else 'off' }}">
+        <div class="track {{ 'on' if track.active else ('ext' if track.ext_active else 'off') }}">
+          {% for bar in track.ext_bars %}
+          <div class="tbar-ext" style="left:{{ '%.2f' | format(bar.left) }}%;width:{{ '%.2f' | format(bar.width) }}%;{% if track.ext_active %}background:{{ rgba(track.color, 0.24) }};border:1px dashed {{ rgba(track.color, 0.88) }};{% else %}background:{{ rgba(track.color, 0.10) }};border:1px dashed {{ rgba(track.color, 0.28) }};{% endif %}"></div>
+          {% endfor %}
           {% for bar in track.bars %}
           <div class="tbar" style="left:{{ '%.2f' | format(bar.left) }}%;width:{{ '%.2f' | format(bar.width) }}%;background:{{ track.color }};{% if track.active %}box-shadow:0 0 10px {{ track.color }},0 0 3px #ffffff;border:1px solid #ffffff;{% else %}opacity:0.22;{% endif %}"></div>
           {% endfor %}

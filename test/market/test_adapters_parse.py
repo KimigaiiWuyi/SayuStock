@@ -69,6 +69,7 @@ from SayuStock.utils.market.adapters.sina.parse import (
     parse_money_flow_rank,
     parse_turnover_quotes,
     parse_industry_summary,
+    parse_us_mink_intraday,
     sina_symbol_from_secid,
 )
 from SayuStock.utils.market.adapters.nasdaq.parse import (
@@ -154,7 +155,42 @@ def test_eastmoney_quote_f45_fallback_and_intraday() -> None:
     assert not is_market_error(qd) and qd.price == 115.4 and qd.change_pct is None
 
     no_name = parse_quote_payload({"data": {"f57": "609999", "f43": 106.0, "f60": 100.0}}, provider_symbol="1.609999")
-    assert not is_market_error(no_name) and no_name.symbol.name == "609999"
+    assert not is_market_error(no_name) and no_name.symbol.name == "609999" and no_name.ext_session is None
+
+    # 美股延展时段（夜盘 / 盘前 / 盘后 / 休市保留盘后 / 盘中清空）
+    us_base: dict[str, object] = {
+        "f57": "NVDA",
+        "f58": "英伟达 (美股)",
+        "f43": 138.81,
+        "f60": 150.57,
+        "f170": -7.81,
+        "f482": 140.45,
+        "f483": -6.72,
+        "f484": -10.12,
+        "f486": 133.625,
+        "f487": -3.74,
+        "f488": -5.185,
+        "f821": 136.8,
+        "f822": -2.01,
+        "f823": -1.45,
+    }
+    q_night = parse_quote_payload(
+        {"data": {**us_base, "f292": 5, "f824": 2}}, provider_symbol="105.NVDA", sec_type="美股"
+    )
+    assert not is_market_error(q_night) and q_night.ext_session == "夜盘"
+    assert q_night.ext_price == 136.8 and q_night.ext_change_pct == -1.45 and q_night.ext_change_amount == -2.01
+    q_pre = parse_quote_payload(
+        {"data": {**us_base, "f292": 11, "f824": 0}}, provider_symbol="105.NVDA", sec_type="美股"
+    )
+    assert not is_market_error(q_pre) and q_pre.ext_session == "盘前" and q_pre.ext_price == 140.45
+    q_after = parse_quote_payload(
+        {"data": {**us_base, "f292": 5, "f824": 0}}, provider_symbol="105.NVDA", sec_type="美股"
+    )
+    assert not is_market_error(q_after) and q_after.ext_session == "盘后" and q_after.ext_price == 133.625
+    q_reg = parse_quote_payload(
+        {"data": {**us_base, "f292": 2, "f824": 0}}, provider_symbol="105.NVDA", sec_type="美股"
+    )
+    assert not is_market_error(q_reg) and q_reg.ext_session is None and q_reg.ext_price is None
 
 
 def test_eastmoney_kline_board_finance_and_sort_order() -> None:
@@ -352,6 +388,106 @@ def test_sina_parse_symbols_quotes_kline_and_breadth() -> None:
     )
     qu = parse_hq_line_us(us_hq, symbol=_sym("106.BABA", "阿里巴巴", sec_type="美股"))
     assert not is_market_error(qu) and qu.prev_close == 116.31 and qu.as_of is None
+    assert qu.ext_session == "盘前" and qu.ext_price == 112.25 and qu.ext_change_pct == 1.31
+
+    us_night_hq = (
+        "英伟达,138.8100,-7.81,2026-12-07 15:38:35,-11.7600,140.0500,141.1800,136.5100,"
+        "243.1200,124.2500,345830898,367659043,3345321000000,9.34,14.860000,0.00,2.37,0.00,0.00,"
+        "24100000000,69,137.0300,-1.28,-1.78,Dec 07 02:38AM EST,Dec 04 04:00PM EST,150.5700,"
+        "0,1,2026,48066171572.9635"
+    )
+    qn = parse_hq_line_us(us_night_hq, symbol=_sym("105.NVDA", "英伟达", sec_type="美股"))
+    assert not is_market_error(qn) and qn.ext_session == "夜盘"
+    assert qn.ext_price == 137.03 and qn.ext_change_pct == -1.28 and qn.ext_change_amount == -1.78
+
+    us_idx_hq = (
+        "纳斯达克,24186.7792,-2.37,2026-12-05 09:16:16,-586.2402,24379.6612,24531.2175,24063.1336,"
+        "27722.7480,20690.2500,7696230755,7912733667,0,0.00,--,0.00,0.00,0.00,0.00,0,0,0.0000,"
+        "0.00,0.00,,Dec 04 05:15PM EST,24773.0194,0,1,2026,0.0000"
+    )
+    qi = parse_hq_line_us(us_idx_hq, symbol=_sym("100.NDX", "纳斯达克", sec_type="指数"))
+    assert not is_market_error(qi) and qi.ext_session is None and qi.ext_price is None
+
+    # 常规盘中 parts[25] 晚于残留的盘前 parts[24]：必须清空过期延展价
+    us_reg_hq = us_night_hq.replace("Dec 07 02:38AM EST,Dec 04 04:00PM EST", "Dec 07 09:29AM EST,Dec 07 10:30AM EST")
+    q_reg = parse_hq_line_us(us_reg_hq, symbol=_sym("105.NVDA", "英伟达", sec_type="美股"))
+    assert not is_market_error(q_reg) and q_reg.ext_session is None and q_reg.ext_price is None
+
+    # 周五 20:00 ET 盘后收尾、16:03 收盘集合竞价补单、跨年 Jan 02 盘前
+    us_fri_close = us_night_hq.replace("Dec 07 02:38AM EST,Dec 04 04:00PM EST", "Dec 04 08:00PM EST,Dec 04 04:00PM EST")
+    q_fri = parse_hq_line_us(us_fri_close, symbol=_sym("105.NVDA", "英伟达", sec_type="美股"))
+    assert not is_market_error(q_fri) and q_fri.ext_session == "盘后"
+
+    us_after_auc = us_night_hq.replace("Dec 07 02:38AM EST,Dec 04 04:00PM EST", "Dec 07 04:02PM EST,Dec 07 04:03PM EST")
+    q_auc = parse_hq_line_us(us_after_auc, symbol=_sym("105.NVDA", "英伟达", sec_type="美股"))
+    assert not is_market_error(q_auc) and q_auc.ext_session == "盘后"
+
+    us_ny_pre = us_night_hq.replace(
+        "Dec 07 02:38AM EST,Dec 04 04:00PM EST,150.5700,0,1,2026",
+        "Jan 02 04:08AM EST,Dec 31 04:00PM EST,150.5700,0,1,2027",
+    )
+    q_ny = parse_hq_line_us(us_ny_pre, symbol=_sym("105.NVDA", "英伟达", sec_type="美股"))
+    assert not is_market_error(q_ny) and q_ny.ext_session == "盘前"
+
+    # 23/5 夜盘跨美东午夜切日：美东 20:00–23:59 与次日 00:00–16:00 归属同一交易日
+    mink_rows = [
+        {
+            "d": "2026-12-06 20:05:00",
+            "o": "137.0",
+            "h": "137.5",
+            "l": "136.8",
+            "c": "137.2",
+            "v": "1000",
+            "a": "137200",
+        },
+        {
+            "d": "2026-12-07 02:30:00",
+            "o": "137.2",
+            "h": "137.4",
+            "l": "136.9",
+            "c": "137.0",
+            "v": "1500",
+            "a": "205500",
+        },
+        {
+            "d": "2026-12-07 09:30:00",
+            "o": "137.0",
+            "h": "138.0",
+            "l": "136.9",
+            "c": "137.8",
+            "v": "5000",
+            "a": "689000",
+        },
+    ]
+    us_mink = parse_us_mink_intraday(
+        mink_rows,
+        symbol=_sym("105.NVDA", "英伟达", sec_type="美股"),
+        quote=qn,
+        today=date(2026, 12, 7),
+    )
+    assert not is_market_error(us_mink) and len(us_mink.points) == 3
+
+    # 末时刻标注的 20:00:00 盘后收尾 bar 仍归当日，不得把周五整日截空成 1 根
+    fri_rows = [
+        {
+            "d": "2026-12-04 16:00:00",
+            "o": "138.0",
+            "h": "139.0",
+            "l": "137.8",
+            "c": "138.8",
+            "v": "1000",
+            "a": "138800",
+        },
+        {"d": "2026-12-04 19:59:00", "o": "138.5", "h": "138.6", "l": "138.2", "c": "138.4", "v": "500", "a": "69200"},
+        {"d": "2026-12-04 20:00:00", "o": "138.4", "h": "138.5", "l": "138.3", "c": "138.5", "v": "300", "a": "41550"},
+    ]
+    fri_mink = parse_us_mink_intraday(
+        fri_rows,
+        symbol=_sym("105.NVDA", "英伟达", sec_type="美股"),
+        quote=q_fri,
+        today=date(2026, 12, 5),
+    )
+    assert not is_market_error(fri_mink) and len(fri_mink.points) == 3
 
     daily = [
         {

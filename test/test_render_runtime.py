@@ -52,7 +52,7 @@ from SayuStock.utils.my_stock_html import WATCH_INDEXES, watchlist_width, build_
 from SayuStock.stock_info.draw_info import _flow_image_uri
 from SayuStock.stock_stockinfo.data import CloudMapDataResult
 from SayuStock.utils.market.display import DisplayItem
-from SayuStock.utils.all_weather_html import CSS_WIDTH as WEATHER_WIDTH, build_all_weather_html
+from SayuStock.utils.all_weather_html import CSS_WIDTH as WEATHER_WIDTH, _session_tracks, build_all_weather_html
 from SayuStock.stock_ai.forecast_chart import draw_forecast_chart
 from SayuStock.utils.fund_holdings_html import PAGE_W as FUND_WIDTH, FundHoldingRow, build_fund_holdings_html
 from SayuStock.utils.paper_holdings_html import (
@@ -379,6 +379,64 @@ def test_chart_and_card_gallery_render_with_evidence() -> None:
     async def _run() -> None:
         single = _intraday_series("600101", "远山科技", 5, 0.62)
         multi = _intraday_series("600102", "星海微电子", 5, -0.55, phase=1.3)
+        us_sym = SymbolRef("NVDA", "英伟达", AssetClass.EQUITY, "US", "105.NVDA", "美股")
+        us_times = get_trading_datetimes_bjt("105.NVDA", now_bjt=datetime(2026, 12, 4, 23, 0))
+        us_pts = tuple(
+            IntradayPoint(
+                t,
+                140.0 + sin(i / 25) * 2.2 - i * 0.003,
+                140.0,
+                142.0,
+                136.5,
+                2e5,
+                2.8e7,
+                139.2,
+            )
+            for i, t in enumerate(us_times)
+        )
+        us_quote = Quote(
+            symbol=us_sym,
+            price=138.81,
+            open=140.05,
+            high=141.18,
+            low=136.51,
+            prev_close=150.57,
+            change_pct=-7.81,
+            change_amount=-11.76,
+            volume=3.45e8,
+            amount=4.8e10,
+            turnover_rate=1.43,
+            pe=None,
+            pb=None,
+            market_cap=None,
+            float_market_cap=None,
+            industry=None,
+            limit_up=None,
+            limit_down=None,
+            as_of=None,
+            provider="eastmoney",
+            ext_session="夜盘",
+            ext_price=136.80,
+            ext_change_pct=-1.45,
+            ext_change_amount=-2.01,
+        )
+        us_single = IntradaySeries(us_sym, us_pts, us_quote, ndays=1, provider="eastmoney")
+        us_five_pts: list[IntradayPoint] = []
+        for day_offset in range(5):
+            day_times = get_trading_datetimes_bjt(
+                "105.NVDA", now_bjt=datetime(2026, 11, 30, 23, 0) + timedelta(days=day_offset)
+            )
+            for i, t in enumerate(day_times):
+                px = 148.0 - day_offset * 2.0 + sin(i / 25 + day_offset) * 1.8
+                us_five_pts.append(IntradayPoint(t, px, px, px + 0.5, px - 0.5, 2e5, 2.8e7, px))
+        us_five = IntradaySeries(
+            us_sym,
+            tuple(us_five_pts),
+            replace(us_quote, ext_session="盘前", ext_price=140.455, ext_change_pct=1.18, ext_change_amount=1.645),
+            ndays=5,
+            ref_close=150.57,
+            provider="eastmoney",
+        )
         compared = prepare_compare(
             [
                 replace(_kline_series("沪深300ETF", n=134, seed=4), provider="eastmoney"),
@@ -387,14 +445,21 @@ def test_chart_and_card_gallery_render_with_evidence() -> None:
         )
         charts = {
             "01-intraday": prepare_single_intraday(replace(single, points=single.points[-158:], ndays=1)),
+            "01b-us-intraday-ext": prepare_single_intraday(us_single),
             "02-intraday-five-day": prepare_single_intraday(single),
+            "02b-us-five-day-ext": prepare_single_intraday(us_five),
             "04-multi-five-day": prepare_multi_intraday([single, multi]),
             "05-kline": prepare_kline(_kline_series("星海微电子", n=134)),
             "06-compare": compared,
         }
         for name, page in charts.items():
             assert not isinstance(page, str), page
-            assert "数据来源" in page_html(page)
+            html_chart = page_html(page)
+            assert "数据来源" in html_chart
+            if name == "01b-us-intraday-ext":
+                assert "夜盘" in html_chart and "136.80" in html_chart and "-1.45%" in html_chart
+            if name == "02b-us-five-day-ext":
+                assert "盘前" in html_chart and "140.455" in html_chart and "+1.18%" in html_chart
             payload = await render_chart(page)
             _save_evidence("charts", name, payload)
             if name == "05-kline":
@@ -467,13 +532,18 @@ def test_chart_and_card_gallery_render_with_evidence() -> None:
         generic_spark = build_sparkline_svg([100 + sin(i / 3) + i * 0.04 for i in range(45)], 100.0, up=True)
         idx_quotes = [_quote(code, name, 3930.0, 0.5, None, "指数") for name, code in WATCH_INDEXES]
         watch_html = build_my_stock_html(
-            quotes=[(q1, "588170"), (replace(q1, change_amount=None, prev_close=0.654), "512880")],
+            quotes=[
+                (q1, "588170"),
+                (replace(q1, change_amount=None, prev_close=0.654), "512880"),
+                (us_quote, "105.NVDA"),
+            ],
             index_quotes=idx_quotes,
-            saved_count=3,
-            sparklines={"588170": generic_spark},
+            saved_count=4,
+            sparklines={"588170": generic_spark, "105.NVDA": generic_spark},
             failures=[Failure("000858", "东方财富网络异常")],
         )
         assert ">+0.002<" in watch_html and ">-0.002<" in watch_html
+        assert "q-ext-badge" in watch_html and "夜盘 136.80 -1.45%" in watch_html
         assert watchlist_width(18) < watchlist_width(26)
         fund_html = build_fund_holdings_html(
             fund_name="沪深优选成长混合",
@@ -516,9 +586,19 @@ def test_chart_and_card_gallery_render_with_evidence() -> None:
             title_num="5",
         )
         weather_html = build_all_weather_html(
-            [("国际市场", idx_items), ("加密货币", [DisplayItem("BTC", 85013.0, 1.87)])],
-            now=datetime(2026, 8, 24, 10, 42),
-            sparklines={"上证指数": generic_spark, "BTC": generic_spark},
+            [
+                ("国际市场", [*idx_items, DisplayItem("纳斯达克", 24186.78, -2.37, code="100.NDX")]),
+                ("加密货币", [DisplayItem("BTC", 85013.0, 1.87)]),
+            ],
+            now=datetime(2026, 12, 7, 15, 40),
+            sparklines={"上证指数": generic_spark, "纳斯达克": generic_spark, "BTC": generic_spark},
+        )
+        assert "tbar-ext" in weather_html and 'class="track ext"' in weather_html
+        winter_tail_tracks = _session_tracks(datetime(2026, 12, 8, 8, 30))
+        us_track = next(track for track in winter_tail_tracks if track.name == "美股")
+        assert us_track.ext_active is True
+        assert any(
+            bar.left == pytest.approx(0.0) and bar.width == pytest.approx(100.0 / 24.0) for bar in us_track.ext_bars
         )
         paper_index = [
             DisplayItem("上证指数", 3930.12, -0.30, provider="tencent"),

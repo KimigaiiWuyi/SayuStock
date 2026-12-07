@@ -9,6 +9,7 @@ from ...errors import MarketError, empty_error, parse_error
 from ...models import Quote, SymbolRef
 from .json_util import opt_str, opt_float, as_mapping, require_mapping
 from .map_fields import PROVIDER, QUOTE_FIELD
+from ...models.quote import ExtSession
 
 
 def _asset_class(sec_type: str) -> AssetClass:
@@ -64,6 +65,48 @@ def _last_trend_price(root: Mapping[str, object]) -> float | None:
     return None
 
 
+def _parse_us_extended(
+    data: Mapping[str, object],
+    *,
+    exchange: str,
+    base_price: float,
+) -> tuple[ExtSession | None, float | None, float | None, float | None]:
+    """解析美股延展时段（夜盘 / 盘前 / 盘后），口径对齐东财官网前端状态机。"""
+    if exchange != "US":
+        return None, None, None, None
+
+    night_status = opt_float(data, QUOTE_FIELD["night_status"])
+    trade_status = opt_float(data, QUOTE_FIELD["trade_status"])
+
+    # 状态优先级与东财前端 us2.js 一致：夜盘中 > 盘前 > 盘后/休市保留最近盘后
+    session: ExtSession
+    if night_status == 2.0:
+        session = "夜盘"
+        px = opt_float(data, QUOTE_FIELD["night_price"])
+        pct = opt_float(data, QUOTE_FIELD["night_change_pct"])
+        amt = opt_float(data, QUOTE_FIELD["night_change_amount"])
+    elif trade_status == 11.0:
+        session = "盘前"
+        px = opt_float(data, QUOTE_FIELD["pre_price"])
+        pct = opt_float(data, QUOTE_FIELD["pre_change_pct"])
+        amt = opt_float(data, QUOTE_FIELD["pre_change_amount"])
+    elif trade_status in (5.0, 12.0):
+        session = "盘后"
+        px = opt_float(data, QUOTE_FIELD["after_price"])
+        pct = opt_float(data, QUOTE_FIELD["after_change_pct"])
+        amt = opt_float(data, QUOTE_FIELD["after_change_amount"])
+    else:
+        return None, None, None, None
+
+    if px is None or px <= 0.0:
+        return None, None, None, None
+    if amt is None and base_price > 0.0:
+        amt = round(px - base_price, 4)
+    if pct is None and amt is not None and base_price > 0.0:
+        pct = round(amt / base_price * 100.0, 2)
+    return session, px, pct, amt
+
+
 def parse_quote_payload(
     payload: object,
     *,
@@ -105,11 +148,17 @@ def parse_quote_payload(
     if industry is None:
         industry = opt_str(data, QUOTE_FIELD["industry_alt"])
 
+    exchange = _exchange(provider_symbol, sec_type)
+    ext_session, ext_price, ext_change_pct, ext_change_amount = _parse_us_extended(
+        data,
+        exchange=exchange,
+        base_price=price,
+    )
     symbol = SymbolRef(
         code=code,
         name=name,
         asset_class=_asset_class(sec_type or name_raw),
-        exchange=_exchange(provider_symbol, sec_type),
+        exchange=exchange,
         provider_symbol=provider_symbol,
         sec_type=(sec_type or "").strip(),
     )
@@ -133,6 +182,10 @@ def parse_quote_payload(
         limit_up=opt_float(data, QUOTE_FIELD["limit_up"]),
         limit_down=opt_float(data, QUOTE_FIELD["limit_down"]),
         as_of=None,
+        ext_session=ext_session,
+        ext_price=ext_price,
+        ext_change_pct=ext_change_pct,
+        ext_change_amount=ext_change_amount,
     )
 
 

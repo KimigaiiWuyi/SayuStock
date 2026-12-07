@@ -6,7 +6,15 @@ from datetime import datetime
 from dataclasses import dataclass
 
 from .constant import bond, whsc, crypto, i_code, commodity
-from .time_range import now_bjt, is_market_active_now, get_sessions_for_code, has_session_started_today
+from .time_range import (
+    Market,
+    now_bjt,
+    is_market_active_now,
+    get_extended_sessions,
+    get_sessions_for_code,
+    has_session_started_today,
+    is_extended_session_active,
+)
 from .market.display import DisplayItem, source_footer
 from ..render.templates import render_template
 from ..render.card_widgets import footer_uri
@@ -186,15 +194,17 @@ def _spark_for(item: DisplayItem, sparklines: dict[str, str] | None) -> str:
     return ""
 
 
+def _axis_minutes(hhmm: str) -> int:
+    """HH:MM 在 08:00 起算的 24h 圆轴上的分钟偏移。"""
+    hour, minute = map(int, hhmm.split(":"))
+    return (hour * 60 + minute - _AXIS_START_MIN) % _AXIS_SPAN_MIN
+
+
 def _hhmm_pct(hhmm: str, *, close: bool = False) -> float:
     """08:00→次日 08:00 轴上的百分比。close 时 08:00 为 100%。"""
     if close and hhmm == "08:00":
         return 100.0
-    hour, minute = map(int, hhmm.split(":"))
-    mins = hour * 60 + minute
-    if mins < _AXIS_START_MIN:
-        mins += 24 * 60
-    return max(0.0, min(100.0, (mins - _AXIS_START_MIN) / _AXIS_SPAN_MIN * 100.0))
+    return max(0.0, min(100.0, _axis_minutes(hhmm) / _AXIS_SPAN_MIN * 100.0))
 
 
 def _now_pct(now: datetime) -> float:
@@ -250,24 +260,45 @@ class SessionTrack:
     color: str
     active: bool
     bars: list[SessionBar]
+    ext_bars: tuple[SessionBar, ...] = ()
+    ext_active: bool = False
+
+
+def _spans_to_bars(spans: list[tuple[str, str]]) -> list[SessionBar]:
+    bars: list[SessionBar] = []
+    for start, end in spans:
+        if start == end:
+            bars.append(SessionBar(0.0, 100.0))
+            continue
+        left_min = _axis_minutes(start)
+        right_min = _axis_minutes(end)
+        if right_min <= left_min:
+            right_min += _AXIS_SPAN_MIN
+        left = left_min / _AXIS_SPAN_MIN * 100.0
+        if right_min <= _AXIS_SPAN_MIN:
+            width = (right_min - left_min) / _AXIS_SPAN_MIN * 100.0
+            bars.append(SessionBar(left, max(0.8, width)))
+            continue
+        first_width = (_AXIS_SPAN_MIN - left_min) / _AXIS_SPAN_MIN * 100.0
+        second_width = (right_min - _AXIS_SPAN_MIN) / _AXIS_SPAN_MIN * 100.0
+        bars.append(SessionBar(left, max(0.8, first_width)))
+        if second_width > 0:
+            bars.append(SessionBar(0.0, max(0.8, second_width)))
+    return bars
 
 
 def _session_tracks(now: datetime) -> list[SessionTrack]:
     rows: list[SessionTrack] = []
     for name, code in _TRACK_CODE.items():
         spans = [("08:00", "08:00")] if name == "加密" else get_sessions_for_code(code, now)
-        bars: list[SessionBar] = []
-        for start, end in spans:
-            left = _hhmm_pct(start)
-            right = _hhmm_pct(end, close=end == "08:00")
-            if start == end:
-                bars.append(SessionBar(0.0, 100.0))
-            elif right < left:
-                bars.extend((SessionBar(left, 100.0 - left), SessionBar(0.0, right)))
-            else:
-                bars.append(SessionBar(left, max(0.8, right - left)))
+        bars = _spans_to_bars(spans)
         active = is_market_active_now(code, now_bjt=now) and has_session_started_today(code, now_bjt=now)
-        rows.append(SessionTrack(name, _TRACK_COLOR[name], active, bars))
+        ext_bars: tuple[SessionBar, ...] = ()
+        ext_active = False
+        if name == "美股":
+            ext_bars = tuple(_spans_to_bars(get_extended_sessions(Market.US_STOCK, now)))
+            ext_active = not active and is_extended_session_active(Market.US_STOCK, now)
+        rows.append(SessionTrack(name, _TRACK_COLOR[name], active, bars, ext_bars, ext_active))
     return rows
 
 

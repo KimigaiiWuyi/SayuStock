@@ -1,5 +1,6 @@
 import re
 import json
+import time
 import random
 import asyncio
 from typing import Any, Dict, List, Tuple, Union, Literal, Mapping, Optional, TypedDict
@@ -23,6 +24,7 @@ from .constant import (
     SINGLE_LINE_FIELDS1,
     SINGLE_LINE_FIELDS2,
     SINGLE_STOCK_FIELDS,
+    US_EXT_STOCK_FIELDS,
     ErroText,
     market_dict,
     header_simple,
@@ -95,10 +97,12 @@ EASTMONEY_KLINE_DEFAULT_DAYS: Dict[str, int] = {
     "111": 365,
 }
 
-# 单个域名的一次请求超时（秒）。push2 / push2delay 两个域名各给一次机会，
-# 所以一次 stock_request 的最坏总时长仍是 20s（与其它行情源一致），
-# 但要小于链上 per-source 封顶，备用域名的重试才有意义。
+# 单个域名的一次请求超时（秒）。普通 push2 链两域名最坏 20s；
+# 美股 highdec 链有三个域名，单次收紧到 7.5s，最坏 22.5s 仍低于链上 25s 封顶。
 _EM_ATTEMPT_TIMEOUT_S = 10
+_EM_HIGHDEC_ATTEMPT_TIMEOUT_S = 7.5
+_EM_HIGHDEC_FAIL_THRESHOLD = 2
+_EM_HIGHDEC_COOLDOWN_S = 180.0
 
 
 class EastMoneyStockItem(TypedDict):
@@ -130,10 +134,24 @@ class EastMoneyRequester:
         self.now_queue = 0
         self.menu_cache: Dict[str, Dict[int, Dict[str, str]]] = {}
         self.preferred_push_domain: Literal["push2", "push2delay"] = "push2"
+        self._highdec_fail_streak = 0
+        self._highdec_cooldown_until = 0.0
+
+    def _record_highdec_failure(self) -> None:
+        self._highdec_fail_streak += 1
+        if self._highdec_fail_streak >= _EM_HIGHDEC_FAIL_THRESHOLD:
+            self._highdec_cooldown_until = time.monotonic() + _EM_HIGHDEC_COOLDOWN_S
+            logger.warning("[SayuStock][EM] push2highdec 连续失败，短时冷却并改走 push2 双域")
+
+    def _record_highdec_success(self) -> None:
+        self._highdec_fail_streak = 0
+        self._highdec_cooldown_until = 0.0
 
     def _update_preferred_domain(self, req_url: str) -> None:
         """根据失败的 URL 更新首选域名。"""
-        if "push2.eastmoney.com" in req_url and "push2delay" not in req_url:
+        if "push2highdec.eastmoney.com" in req_url:
+            self._record_highdec_failure()
+        elif "push2.eastmoney.com" in req_url and "push2delay" not in req_url:
             self.preferred_push_domain = "push2delay"
             logger.info("[SayuStock][EM] push2 失败，后续优先使用 push2delay")
         elif "push2delay.eastmoney.com" in req_url:
@@ -184,10 +202,19 @@ class EastMoneyRequester:
                 urls = [delay_url, url]
             else:
                 urls = [url, delay_url]
+        elif "push2highdec.eastmoney.com" in url:
+            # 美股高精度/夜盘域失败时继续走常规 push2 双域名，连续失败后短时冷却跳过。
+            fallback = url.replace("push2highdec.eastmoney.com", "push2.eastmoney.com", 1)
+            delay_fallback = url.replace("push2highdec.eastmoney.com", "push2delay.eastmoney.com", 1)
+            push_chain = (
+                [delay_fallback, fallback] if self.preferred_push_domain == "push2delay" else [fallback, delay_fallback]
+            )
+            urls = push_chain if time.monotonic() < self._highdec_cooldown_until else [url, *push_chain]
         elif "push2his.eastmoney.com" in url:
             # push2his 无备用域名，瞬断/超时给一次重试（总时长仍 ≤ 20s）
             urls = [url, url]
 
+        timeout_s = _EM_HIGHDEC_ATTEMPT_TIMEOUT_S if len(urls) > 2 else _EM_ATTEMPT_TIMEOUT_S
         async with ClientSession(
             connector=TCPConnector(verify_ssl=True),
             headers=request_headers,
@@ -212,14 +239,9 @@ class EastMoneyRequester:
                         params=params,
                         json=_json,
                         data=data,
-                        # 单个域名的单次请求超时。原先 300s 等于没有超时：一个卡住的
-                        # 连接会把优先级链的取数预算整个吃光，后面的源根本没机会被轮到。
-                        # 但不能只压到 20s 了事——push2 卡满 20s 时，链上
-                        # SOURCE_TIMEOUT_S=25s 的每源封顶会把「切备用域名」的那次重试
-                        # 直接掐掉，而 push2 被限流时 push2delay 往往是通的
-                        # （全 A 翻页实测就死在这里）。每域名 10s × 最多两个域名，
-                        # 总时长仍是 20s，重试也真的来得及。
-                        timeout=ClientTimeout(total=_EM_ATTEMPT_TIMEOUT_S),
+                        # 原先 300s 会拖死整条源链；push2 限流时 push2delay 往往可通。
+                        # 三段 highdec 链单次 7.5s，最坏约 22.5s，仍低于链上 25s 封顶。
+                        timeout=ClientTimeout(total=timeout_s),
                     ) as resp:
                         try:
                             raw_data = await resp.json(content_type=None)
@@ -246,6 +268,8 @@ class EastMoneyRequester:
                         if isinstance(raw_data, dict) and "rc" in raw_data and raw_data["rc"] == -400016:
                             logger.warning(f"[SayuStock][EM] 限流 -400016，不再重试备用域名: {req_url}")
                             return -400016
+                        if "push2highdec.eastmoney.com" in req_url:
+                            self._record_highdec_success()
                         return raw_data
                 except ServerDisconnectedError:
                     logger.warning(f"[SayuStock][EM] 请求 {req_url} 连接断开。")
@@ -410,6 +434,27 @@ class EastMoneyRequester:
             )
         return stock_data
 
+    @staticmethod
+    def _stock_quote_request(sec_id: str) -> Tuple[str, Tuple[Tuple[str, str], ...]]:
+        """构建个股盘口请求；美股个股/ETF 走 push2highdec 以获取夜盘字段。"""
+        is_us_equity = sec_id.startswith(("105.", "106.", "107.", "153."))
+        fields = [*SINGLE_STOCK_FIELDS, *US_EXT_STOCK_FIELDS] if is_us_equity else SINGLE_STOCK_FIELDS
+        params: list[tuple[str, str]] = [
+            ("pz", "200"),
+            ("po", "1"),
+            ("np", "1"),
+            ("fltt", "2"),
+            ("invt", "2"),
+            ("fid", "f3"),
+            ("pn", "1"),
+            ("secid", sec_id),
+            ("fields", ",".join(fields)),
+        ]
+        if is_us_equity:
+            params.append(("dect", "1"))
+            return "https://push2highdec.eastmoney.com/api/qt/stock/get", tuple(params)
+        return "https://push2.eastmoney.com/api/qt/stock/get", tuple(params)
+
     @async_file_cache(market="{sec_id}", sector="single-stock", suffix="json", minutes=2)
     async def get_single_stock(self, sec_id: str, sec_type: str) -> Union[Dict[str, Any], str]:
         """获取个股实时盘口并合并当日分时。
@@ -422,18 +467,7 @@ class EastMoneyRequester:
             东方财富个股实时行情 JSON，并附加 `trends` 分时数组；找不到标的
             或请求失败时返回错误文本。
         """
-        params: List[Tuple[str, Any]] = [
-            ("pz", "200"),
-            ("po", "1"),
-            ("np", "1"),
-            ("fltt", "2"),
-            ("invt", "2"),
-            ("fid", "f3"),
-            ("pn", "1"),
-            ("secid", sec_id),
-            ("fields", ",".join(SINGLE_STOCK_FIELDS)),
-        ]
-        url = "https://push2.eastmoney.com/api/qt/stock/get"
+        url, params = self._stock_quote_request(sec_id)
         resp = await self.stock_request(url, "GET", params=params)
         if isinstance(resp, int):
             return f"[SayuStock] 请求错误, 错误码: {resp}！"
@@ -449,18 +483,7 @@ class EastMoneyRequester:
     @async_file_cache(market="{sec_id}", sector="single-stock-quote", suffix="json", minutes=2)
     async def get_single_stock_quote(self, sec_id: str, sec_type: str) -> Union[Dict[str, Any], str]:
         """仅获取个股实时盘口，不附带当日分时（供多日分时复用，减少冗余 trends2 请求）。"""
-        params: List[Tuple[str, Any]] = [
-            ("pz", "200"),
-            ("po", "1"),
-            ("np", "1"),
-            ("fltt", "2"),
-            ("invt", "2"),
-            ("fid", "f3"),
-            ("pn", "1"),
-            ("secid", sec_id),
-            ("fields", ",".join(SINGLE_STOCK_FIELDS)),
-        ]
-        url = "https://push2.eastmoney.com/api/qt/stock/get"
+        url, params = self._stock_quote_request(sec_id)
         resp = await self.stock_request(url, "GET", params=params)
         if isinstance(resp, int):
             return f"[SayuStock] 请求错误, 错误码: {resp}！"

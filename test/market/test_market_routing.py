@@ -16,7 +16,13 @@ from SayuStock.utils import eastmoney as em
 from SayuStock.utils.stock import request_utils as ru
 from SayuStock.utils.market import get_market, set_market, provider_registry as pr
 from SayuStock.utils.constant import PREFIX_DATA, chinese_stocks
-from SayuStock.utils.time_range import Market, get_market_sessions, is_market_active_now
+from SayuStock.utils.time_range import (
+    Market,
+    get_market_sessions,
+    is_market_active_now,
+    get_extended_sessions,
+    is_extended_session_active,
+)
 from SayuStock.utils.market.enums import (
     RankBy,
     BoardKind,
@@ -679,6 +685,34 @@ def test_eastmoney_domain_fallback_and_headers(monkeypatch: pytest.MonkeyPatch) 
     timeout_hosts.add("push2delay.eastmoney.com")
     assert asyncio.run(requester.stock_request("https://push2.eastmoney.com/api/qt/stock/get")) == -400016
 
+    # 美股个股/ETF 盘口走 push2highdec + dect=1，失败时保留 push2 → push2delay 完整容灾链
+    us_url, us_params = em.EastMoneyRequester._stock_quote_request("105.NVDA")
+    us_param_map = dict(us_params)
+    assert "push2highdec.eastmoney.com" in us_url and us_param_map["dect"] == "1"
+    assert "f821" in str(us_param_map["fields"]) and "f824" in str(us_param_map["fields"])
+    cn_url, cn_params = em.EastMoneyRequester._stock_quote_request("1.600519")
+    assert "push2.eastmoney.com" in cn_url and "dect" not in dict(cn_params)
+    requester.preferred_push_domain = "push2"
+    timeout_hosts.clear()
+    timeout_hosts.add("push2highdec.eastmoney.com")
+    attempts.clear()
+    fallback_resp = asyncio.run(requester.stock_request(us_url))
+    assert isinstance(fallback_resp, dict) and fallback_resp["data"]["hit"] == "push2.eastmoney.com"
+    timeout_hosts.add("push2.eastmoney.com")
+    attempts.clear()
+    delay_resp = asyncio.run(requester.stock_request(us_url))
+    assert isinstance(delay_resp, dict) and delay_resp["data"]["hit"] == "push2delay.eastmoney.com"
+    assert [url.split("/")[2] for url in attempts] == [
+        "push2highdec.eastmoney.com",
+        "push2.eastmoney.com",
+        "push2delay.eastmoney.com",
+    ]
+    # 连续两次失败后进入短冷却，下一次直接跳过 push2highdec 走常规 push2 双域
+    attempts.clear()
+    cooled_resp = asyncio.run(requester.stock_request(us_url))
+    assert isinstance(cooled_resp, dict) and cooled_resp["data"]["hit"] == "push2delay.eastmoney.com"
+    assert [url.split("/")[2] for url in attempts] == ["push2delay.eastmoney.com"]
+
     # push2his 断连应原地重试一次并成功，而明确限流 rc=-400016 立即返回不重试
     his_calls = 0
 
@@ -843,12 +877,44 @@ def test_market_sessions_and_holidays() -> None:
     ]
     assert is_market_active_now("BTC", datetime(2026, 8, 22, 10, 0)) is True
     assert is_market_active_now("100.NDX", datetime(2026, 8, 22, 2, 0)) is True
+    assert get_extended_sessions(Market.US_STOCK, datetime(2026, 8, 24, 12, 0)) == [
+        ("08:00", "21:30"),
+        ("04:00", "08:00"),
+    ]
+    assert get_extended_sessions(Market.US_STOCK, datetime(2026, 12, 7, 12, 0)) == [
+        ("09:00", "22:30"),
+        ("05:00", "09:00"),
+    ]
+    assert get_extended_sessions(Market.US_INDEX, datetime(2026, 12, 7, 12, 0)) == []
+    # 冬令时 23/5：周一 09:00 接 BlueOcean 夜盘，22:30 转常规盘；周五盘后持续到周六 09:00
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 12, 7, 8, 30)) is False
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 12, 7, 9, 0)) is True
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 12, 7, 16, 0)) is True
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 12, 7, 22, 30)) is False
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 12, 8, 4, 59)) is False
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 12, 8, 5, 0)) is True
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 12, 8, 9, 0)) is True
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 12, 12, 5, 30)) is True
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 12, 12, 8, 59)) is True
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 12, 12, 9, 0)) is False
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 12, 13, 12, 0)) is False
 
     assert is_market_holiday(Market.CRYPTO, datetime(2026, 10, 1, 10, 0)) is False
     assert is_market_holiday(Market.FX, datetime(2026, 1, 1, 20, 0)) is True
     pytest.importorskip("holidays")
+    from SayuStock.utils.market_holidays import us_extended_trade_day, is_us_stock_trading_day
+
     assert is_market_holiday(Market.A_SHARE, datetime(2026, 10, 1, 10, 0)) is True
     assert is_market_holiday(Market.US_STOCK, datetime(2026, 5, 25, 23, 0)) is True
+    assert is_market_holiday(Market.US_INDEX, datetime(2026, 5, 25, 23, 0)) is True
+    # Memorial Day（周一）：美东周日 20:00 起即归属周一假日；节后 20:00–21:00 BlueOcean 也算夜盘
+    assert is_us_stock_trading_day(us_extended_trade_day(datetime(2026, 5, 25, 8, 0))) is False
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 5, 25, 8, 0)) is False
+    assert is_us_stock_trading_day(us_extended_trade_day(datetime(2026, 5, 25, 10, 0))) is False
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 5, 25, 10, 0)) is False
+    assert is_us_stock_trading_day(us_extended_trade_day(datetime(2026, 5, 26, 8, 0))) is True
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 5, 26, 8, 0)) is True
+    assert is_extended_session_active(Market.US_STOCK, datetime(2026, 5, 26, 10, 0)) is True
 
 
 def test_source_label_and_footer() -> None:

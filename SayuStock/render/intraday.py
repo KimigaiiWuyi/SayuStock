@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 
 from .charts import Scale, bar_width, split_area_paths
-from .palette import UP, BLUE, DOWN, FLAT, GRID, TEXT, AMBER, SERIES
+from .palette import UP, BLUE, DOWN, FLAT, GRID, TEXT, AMBER, MUTED, SERIES
 from .chart_page import (
     TOP,
     LEFT,
@@ -36,7 +36,7 @@ from .chart_page import (
 from ..utils.constant import ErroText
 from ..utils.time_range import get_session_anchor_date
 from ..utils.render_data import _intraday_day_axis, build_multi_stock_render_data, build_single_stock_render_data
-from ..utils.market.models import IntradaySeries
+from ..utils.market.models import Quote, IntradaySeries
 from ..utils.market.display import source_footer
 
 LINE_HEIGHT = 400
@@ -134,6 +134,55 @@ def _last_stamp(series: IntradaySeries) -> str:
     return stamp.strftime("%Y-%m-%d %H:%M") if stamp is not None else ""
 
 
+def _price_digits(value: float | None, *, base: int = 2) -> int:
+    return 3 if value is not None and abs(value - round(value, 2)) > 1e-8 else base
+
+
+def _ext_color(quote: Quote) -> str:
+    if quote.ext_change_pct is not None:
+        return _change_color(quote.ext_change_pct)
+    if quote.ext_change_amount is not None:
+        return _change_color(quote.ext_change_amount)
+    return FLAT
+
+
+def _ext_inline_spans(quote: Quote, digits: int) -> tuple[TextSpan, ...]:
+    """五日图空间紧凑时，把延展盘附在「最新价」卡下方一行。"""
+    if not quote.ext_session or quote.ext_price is None:
+        return ()
+    color = _ext_color(quote)
+    ext_digits = max(digits, _price_digits(quote.ext_price))
+    spans: list[TextSpan] = [
+        TextSpan(f"{quote.ext_session} ", MUTED),
+        TextSpan(number_text(quote.ext_price, ext_digits), TEXT, bold=True),
+    ]
+    if quote.ext_change_pct is not None:
+        spans.append(TextSpan(f" {percent_text(quote.ext_change_pct)}", color, bold=True))
+    return tuple(spans)
+
+
+def _ext_legend_card(quote: Quote, digits: int) -> Legend | None:
+    """单日分时页眉独立延展盘卡（夜盘 / 盘前 / 盘后）。"""
+    if not quote.ext_session or quote.ext_price is None:
+        return None
+    color = _ext_color(quote)
+    ext_digits = max(digits, _price_digits(quote.ext_price), _price_digits(quote.ext_change_amount))
+    parts: list[str] = []
+    if quote.ext_change_pct is not None:
+        parts.append(percent_text(quote.ext_change_pct))
+    if quote.ext_change_amount is not None:
+        rounded_amt = round(quote.ext_change_amount, ext_digits) or 0.0
+        sign = "+" if rounded_amt > 0 else ""
+        parts.append(f"({sign}{number_text(rounded_amt, ext_digits)})")
+    detail_lines = ((TextSpan(" ".join(parts), color, bold=True),),) if parts else ()
+    return Legend(
+        quote.ext_session,
+        color,
+        number_text(quote.ext_price, ext_digits),
+        detail_lines=detail_lines,
+    )
+
+
 def prepare_single_intraday(series: IntradaySeries) -> ChartPage | str:
     data = build_single_stock_render_data(series)
     if isinstance(data, str):
@@ -149,7 +198,7 @@ def prepare_single_intraday(series: IntradaySeries) -> ChartPage | str:
     limit = max(data.max_fluctuation * 100 + 1, 1.0)
     scale = panel_scale(price, -limit, limit, lambda value: f"{value:g}%")
     quote_price = data.new_price
-    digits = 3 if quote_price is not None and abs(quote_price - round(quote_price, 2)) > 1e-8 else 2
+    digits = _price_digits(quote_price)
     price.right_axis = [
         Tick(tick.pos, number_text(data.open_price * (1 + float(tick.label[:-1]) / 100), digits)) for tick in price.axis
     ]
@@ -168,12 +217,22 @@ def prepare_single_intraday(series: IntradaySeries) -> ChartPage | str:
     quote = series.quote
     footer = source_footer(series.provider, quote.provider if quote is not None else None)
     title = f"{data.stock_name}  {data.stock_code}"
+    ext_inline = _ext_inline_spans(quote, digits) if (data.ndays > 1 and quote is not None) else ()
     legend = [
-        Legend("最新价", TEXT, number_text(quote_price, digits)),
+        Legend(
+            "最新价",
+            TEXT,
+            number_text(quote_price, digits),
+            detail_lines=(ext_inline,) if ext_inline else (),
+        ),
         Legend("今日涨跌", _change_color(data.today_change), percent_text(data.today_change)),
     ]
     if data.ndays > 1:
         legend.append(Legend(f"{data.ndays}日累计", _change_color(data.ndays_change), percent_text(data.ndays_change)))
+    elif quote is not None:
+        ext_card = _ext_legend_card(quote, digits)
+        if ext_card is not None:
+            legend.append(ext_card)
     if data.ndays > 1:
         reference = "窗口前收" if series.ref_close else "首日收盘"
     elif quote is not None and quote.prev_close:
@@ -280,6 +339,12 @@ def prepare_multi_intraday(series_list: list[IntradaySeries]) -> ChartPage | str
                 detail = f"仅{item_days}日 · {detail}"
                 short_notes.append(f"{item.name}仅{item_days}日")
             detail += f" · 今日 {percent_text(item.today_change)}"
+        if item.source is not None and item.source.quote is not None:
+            q_ext = item.source.quote
+            if q_ext.ext_session and q_ext.ext_price is not None:
+                ext_pct = f" ({percent_text(q_ext.ext_change_pct)})" if q_ext.ext_change_pct is not None else ""
+                ext_digits = _price_digits(q_ext.ext_price)
+                detail += f" · {q_ext.ext_session} {number_text(q_ext.ext_price, ext_digits)}{ext_pct}"
         legend.append(Legend(item.name, color, percent_text(change), detail, value_color=_change_color(change)))
         if item.source is not None:
             providers.append(item.source.provider)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from dataclasses import replace
 
 import pytest
 from kline_fixtures import make_klines
@@ -197,6 +198,47 @@ def test_single_stock_text_one_day() -> None:
     text = rt.single_stock_text(series)
     assert "某股" in text and "12.3" in text and "分时行情" in text
 
+    us_sym = SymbolRef("NVDA", "英伟达", AssetClass.EQUITY, "US", "105.NVDA", "美股")
+    us_q = Quote(
+        us_sym,
+        138.81,
+        140.05,
+        141.18,
+        136.51,
+        150.57,
+        -7.81,
+        -11.76,
+        3.4e8,
+        4.8e10,
+        1.43,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        provider="eastmoney",
+        ext_session="夜盘",
+        ext_price=136.8,
+        ext_change_pct=-1.45,
+        ext_change_amount=-2.01,
+    )
+    us_series = IntradaySeries(
+        us_sym,
+        (IntradayPoint(datetime(2026, 12, 5, 5, 0), 138.81, 140.05, 141.18, 136.51, 100, 13881, 138.81),),
+        us_q,
+    )
+    us_txt = rt.single_stock_text(us_series)
+    assert "夜盘: 136.8 (-1.45%, -2.01)" in us_txt
+    multi_us = rt.single_stock_text([series, us_series], is_multi=True)
+    assert "夜盘: 136.8 (-1.45%, -2.01)" in multi_us
+
+    zero_ext = replace(us_q, ext_change_pct=-0.001, ext_change_amount=-0.0001)
+    zero_txt = rt.single_stock_text(IntradaySeries(us_sym, us_series.points, zero_ext))
+    assert "夜盘: 136.8 (0.00%, 0)" in zero_txt and "+0" not in zero_txt and "-0)" not in zero_txt
+
 
 def test_single_stock_text_five_day() -> None:
     symbol = SymbolRef("000001", "上证指数", AssetClass.INDEX, "SSE", "1.000001")
@@ -228,3 +270,42 @@ def test_single_stock_text_five_day() -> None:
     text = rt.single_stock_text(IntradaySeries(symbol, points, quote, ndays=5), ndays=5)
     assert "5日分时" in text and "分日收盘" in text and "08-26" in text and "09-01" in text
     assert "五日累计" in text and "今日涨跌幅" in text and "开盘价" not in text
+
+    ext_q = Quote(
+        symbol,
+        3979.65,
+        3979.0,
+        4000.0,
+        3960.0,
+        3986.3,
+        -0.17,
+        None,
+        1.0,
+        1.0,
+        1.0,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        datetime(2026, 9, 1, 15, 0),
+        ext_session="盘后",
+        ext_price=3985.5,
+        ext_change_pct=0.15,
+        ext_change_amount=5.85,
+    )
+    ext_five = rt.single_stock_text(IntradaySeries(symbol, points, ext_q, ndays=5), ndays=5)
+    assert "盘后: 3985.5 (+0.15%, +5.85)" in ext_five
+
+    # 美股跨午夜五日分时按会话锚定日聚合，不因 00:00 拆出多余自然日
+    us_sym = SymbolRef("NVDA", "英伟达", AssetClass.EQUITY, "US", "105.NVDA", "美股")
+    us_pts = (
+        IntradayPoint(datetime(2026, 12, 3, 22, 30), 145.0, 145.0, 146.0, 144.0, 1, 1, 145.0),
+        IntradayPoint(datetime(2026, 12, 4, 5, 0), 150.0, 145.0, 150.0, 144.0, 1, 1, 147.0),
+        IntradayPoint(datetime(2026, 12, 4, 22, 30), 140.0, 140.0, 141.0, 139.0, 1, 1, 140.0),
+        IntradayPoint(datetime(2026, 12, 5, 5, 0), 138.0, 140.0, 141.0, 137.0, 1, 1, 139.0),
+    )
+    us_five = rt.single_stock_text(IntradaySeries(us_sym, us_pts, None, ndays=5, ref_close=140.0), ndays=5)
+    assert "12-03 150.0(+7.14%)" in us_five and "12-04 138.0(-8.00%)" in us_five and "12-05" not in us_five

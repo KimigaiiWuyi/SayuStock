@@ -521,7 +521,7 @@ def _rows_from_multi_day_trends(
     *,
     code_id: str,
 ) -> list[dict[str, Any]]:
-    """按会话日切开，每天铺满该日交易分钟，五日图各日等宽。"""
+    """按会话日切开；常规交易分钟铺模板，延展真实点按绝对时间并入。"""
     if not resolved:
         return []
     grouped: dict[date, dict[pd.Timestamp, dict[str, Any]]] = {}
@@ -547,7 +547,9 @@ def _rows_from_multi_day_trends(
         if not session_times:
             rows.extend(existing[t] for t in sorted(existing))
             continue
-        for minute_ts in session_times:
+        # 并入全部真实点与常规会话分钟，避免盘前/盘后/夜盘真实点被模板裁掉
+        axis_times = sorted(set(session_times) | set(existing))
+        for minute_ts in axis_times:
             if minute_ts in existing:
                 rows.append(existing[minute_ts])
             else:
@@ -610,21 +612,40 @@ def _intraday_day_axis(
     return starts, tick_pos, tick_lab
 
 
-def _last_session_change_amount(price_history_pd: pd.DataFrame) -> tuple[float | None, float | None]:
+def _last_session_change_amount(
+    price_history_pd: pd.DataFrame,
+    *,
+    code_id: str = "",
+) -> tuple[float | None, float | None]:
     """最后一节分时的涨跌幅（%）和成交额。报价缺失时给页眉用。"""
     if price_history_pd.empty:
         return None, None
     dts = pd.to_datetime(_frame_column(price_history_pd, "dt"))
     prices = _frame_column(price_history_pd, "price")
     money = _frame_column(price_history_pd, "money")
-    days = dts.dt.date
+    day_list: list[date | None] = []
+    for ts in dts:
+        stamp = _as_timestamp(ts)
+        if stamp is None:
+            day_list.append(None)
+        elif code_id:
+            # 跨午夜品种（美股/美期）按会话锚定日归并，避免把一节分时切两半
+            day_list.append(get_session_anchor_date(code_id, now_bjt=_naive_bjt(stamp)))
+        else:
+            day_list.append(stamp.date())
     # 会话补齐会在末尾垫无价分钟，最后一节必须是有成交价的那天
-    priced_days = days[prices.notna()].dropna()
-    if priced_days.empty:
+    last_day: date | None = None
+    for day, has_price in zip(day_list, prices.notna().tolist()):
+        if day is not None and has_price:
+            last_day = day
+    if last_day is None:
         return None, None
-    last_day = priced_days.iloc[-1]
-    today_mask = days == last_day
-    prev_mask = days < last_day
+    today_mask = pd.Series([day == last_day for day in day_list], index=price_history_pd.index, dtype=bool)
+    prev_mask = pd.Series(
+        [day is not None and day < last_day for day in day_list],
+        index=price_history_pd.index,
+        dtype=bool,
+    )
     today_prices = _bool_mask_series(prices, today_mask).dropna()
     if today_prices.empty:
         return None, None
@@ -803,7 +824,8 @@ def build_single_stock_render_data(series: IntradaySeries) -> SingleStockRenderD
         last_valid = curr_f
 
     quote = series.quote
-    session_change, session_amount = _last_session_change_amount(price_history_pd)
+    code_id = series.symbol.provider_symbol or series.symbol.code
+    session_change, session_amount = _last_session_change_amount(price_history_pd, code_id=code_id)
     if quote is not None and quote.change_pct is not None:
         today_change = float(quote.change_pct)
     elif session_change is not None:
@@ -917,7 +939,8 @@ def build_multi_stock_render_data(
             logger.warning(f"[SayuStock] Skipping {series.symbol.name} due to invalid open price.")
             continue
         price_history_pd["percentage_change"] = ((price_history_pd["price"] / open_price) - 1) * 100
-        session_change, _ = _last_session_change_amount(price_history_pd)
+        code_id = series.symbol.provider_symbol or series.symbol.code
+        session_change, _ = _last_session_change_amount(price_history_pd, code_id=code_id)
         quote = series.quote
 
         change_column = _frame_column(price_history_pd, "percentage_change")

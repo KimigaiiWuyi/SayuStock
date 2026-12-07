@@ -13,6 +13,7 @@ from SayuStock.utils.constant import ErroText
 from SayuStock.render.intraday import prepare_multi_intraday
 from SayuStock.utils.time_range import (
     Market,
+    _parse_em_code,
     get_market_sessions,
     is_market_active_now,
     get_session_anchor_date,
@@ -22,6 +23,8 @@ from SayuStock.utils.time_range import (
 from SayuStock.utils.render_data import (
     build_compare_render_data,
     _rows_from_resolved_trends,
+    _last_session_change_amount,
+    _rows_from_multi_day_trends,
     build_multi_stock_render_data,
     build_single_stock_render_data,
     _resolve_trend_absolute_datetimes,
@@ -190,7 +193,20 @@ def test_bjt_sessions_and_overnight_anchor() -> None:
     assert get_market_sessions(Market.US_FUTURE, dt.datetime(2026, 1, 15, 12, 0))[0] == ("07:00", "06:00")
     assert get_market_sessions(Market.US_STOCK, dt.datetime(2026, 8, 24, 12, 0))[0] == ("21:30", "04:00")
     assert get_market_sessions(Market.US_STOCK, dt.datetime(2026, 1, 15, 12, 0))[0] == ("22:30", "05:00")
+    assert get_market_sessions(Market.US_INDEX, dt.datetime(2026, 8, 24, 12, 0))[0] == ("21:30", "04:00")
+    assert _parse_em_code("105.NVDA") == Market.US_STOCK and _parse_em_code("100.NDX") == Market.US_INDEX
     assert get_market_sessions(Market.US_BOND, dt.datetime(2026, 8, 24, 10, 0))[0] == ("06:00", "05:00")
+
+    # 跨午夜美股分时按会话锚定日统计成交额，不被 00:00 截成半节
+    us_df = pd.DataFrame(
+        {
+            "dt": pd.to_datetime(["2026-12-04 22:30", "2026-12-05 00:30", "2026-12-05 05:00"]),
+            "price": [140.0, 139.0, 147.0],
+            "money": [1000.0, 2000.0, 3000.0],
+        }
+    )
+    us_chg, us_amt = _last_session_change_amount(us_df, code_id="105.NVDA")
+    assert us_amt == 6000.0 and us_chg == pytest.approx(5.0)
 
     now = dt.datetime(2026, 7, 24, 1, 5)
     assert get_session_anchor_date("103.NQ00Y", now) == dt.date(2026, 7, 23)
@@ -204,6 +220,14 @@ def test_bjt_sessions_and_overnight_anchor() -> None:
     warr = get_trading_datetimes_bjt("103.NQ00Y", winter)
     assert warr[0] == dt.datetime(2026, 1, 14, 7, 0)
     assert warr[-1] == dt.datetime(2026, 1, 15, 6, 0)
+
+    # 美股 23/5 锚定按美东 20:00 换交易日，周末/假日不向未来跳日
+    assert get_session_anchor_date("105.NVDA", dt.datetime(2026, 12, 8, 8, 59)) == dt.date(2026, 12, 7)
+    assert get_session_anchor_date("105.NVDA", dt.datetime(2026, 12, 8, 9, 0)) == dt.date(2026, 12, 8)
+    assert get_session_anchor_date("105.NVDA", dt.datetime(2026, 8, 25, 7, 59)) == dt.date(2026, 8, 24)
+    assert get_session_anchor_date("105.NVDA", dt.datetime(2026, 8, 25, 8, 0)) == dt.date(2026, 8, 25)
+    assert get_session_anchor_date("105.NVDA", dt.datetime(2026, 12, 5, 15, 0)) == dt.date(2026, 12, 5)
+    assert get_session_anchor_date("105.NVDA", dt.datetime(2026, 5, 25, 12, 0)) == dt.date(2026, 5, 25)
 
 
 def test_a_share_window_and_future_nan_axis(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -276,6 +300,39 @@ def test_overnight_datetime_never_remaps_history() -> None:
         dt.datetime(2026, 7, 24, 1, 0),
     ]
     assert all(t.date() != dt.date(2026, 7, 25) for t in priced)
+
+
+def test_us_extended_multi_day_rows_stay_in_session_order() -> None:
+    """美股夜盘/盘前/盘后真实点归同一 23/5 交易日，多日行轴保持时间递增。"""
+    stamps = [
+        "2026-12-07 09:30",
+        "2026-12-07 22:30",
+        "2026-12-08 00:30",
+        "2026-12-08 05:30",
+        "2026-12-08 08:30",
+        "2026-12-08 09:30",
+        "2026-12-08 22:30",
+        "2026-12-09 00:30",
+        "2026-12-09 05:30",
+        "2026-12-09 08:30",
+    ]
+    trends = [{"datetime": stamp, "price": 100.0 + index, "money": 1.0} for index, stamp in enumerate(stamps)]
+    resolved = _resolve_trend_absolute_datetimes(trends, now_bjt=dt.datetime(2026, 12, 9, 12, 0))
+    rows = _rows_from_multi_day_trends(resolved, code_id="105.NVDA")
+    row_stamps = [pd.Timestamp(row["datetime"]) for row in rows]
+    assert row_stamps == sorted(row_stamps)
+
+    real_stamps = [pd.Timestamp(row["datetime"]) for row in rows if row["price"] is not None]
+    anchors = [get_session_anchor_date("105.NVDA", stamp.to_pydatetime()) for stamp in real_stamps]
+    assert anchors[:5] == [dt.date(2026, 12, 7)] * 5
+    assert anchors[5:] == [dt.date(2026, 12, 8)] * 5
+    afterhours_end = next(
+        i for i, row in enumerate(rows) if pd.Timestamp(row["datetime"]) == pd.Timestamp("2026-12-08 08:30")
+    )
+    next_night = next(
+        i for i, row in enumerate(rows) if pd.Timestamp(row["datetime"]) == pd.Timestamp("2026-12-08 09:30")
+    )
+    assert next_night == afterhours_end + 1
 
 
 def test_multi_stock_overnight_not_shifted() -> None:

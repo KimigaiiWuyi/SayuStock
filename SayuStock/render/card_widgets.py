@@ -109,10 +109,23 @@ class QuoteRow:
     weight: str = ""
     reason: str = ""
     bg: str = ""
+    ext_label: str = ""
+    ext_change: str = ""
+    ext_tone: str = "flat"
 
 
 def watch_quote_row(quote: Quote, code: str, spark: str = "") -> QuoteRow:
     move = price_move(quote)
+    ext_label = ""
+    ext_change = ""
+    ext_tone = "flat"
+    if quote.ext_session and quote.ext_price is not None:
+        ext_label = f"{quote.ext_session} {price_text(quote.ext_price)}"
+        if quote.ext_change_pct is not None:
+            ext_change = signed_pct(quote.ext_change_pct)
+            ext_tone = tone(quote.ext_change_pct)
+        elif quote.ext_change_amount is not None:
+            ext_tone = tone(quote.ext_change_amount)
     return QuoteRow(
         name=quote.symbol.name or quote.symbol.display_name or code,
         details=detail_text(quote.symbol.code or code, quote.turnover_rate, quote.amount),
@@ -123,6 +136,9 @@ def watch_quote_row(quote: Quote, code: str, spark: str = "") -> QuoteRow:
         market=quote.symbol.sec_type,
         spark=spark,
         bg=heat_card_bg(quote.change_pct, angle=105),
+        ext_label=ext_label,
+        ext_change=ext_change,
+        ext_tone=ext_tone,
     )
 
 

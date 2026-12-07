@@ -22,9 +22,10 @@ from datetime import date
 import pandas as pd
 
 from .indicators import swing_stats, normalize_pct, compute_indicators
+from .time_range import get_session_anchor_date
 from .render_data import IpoCalendarRow, IpoCalendarRenderData
 from .market.enums import IpoStage
-from .market.models import KlineSeries, BoardSnapshot, IntradaySeries
+from .market.models import Quote, KlineSeries, BoardSnapshot, IntradaySeries
 from .market.convert.dataframe import kline_to_df
 
 __all__ = [
@@ -249,12 +250,13 @@ def _intraday_ref_close(series: IntradaySeries) -> float | None:
     """多日分时 0 轴：窗口前收；缺省则用第一天最后一个有效价。"""
     if series.ref_close is not None and series.ref_close != 0:
         return float(series.ref_close)
+    code_id = series.symbol.provider_symbol or series.symbol.code
     first_day: date | None = None
     last: float | None = None
     for point in series.points:
         if point.price == 0.0:
             continue
-        day = point.ts.date()
+        day = get_session_anchor_date(code_id, now_bjt=point.ts) if code_id else point.ts.date()
         if first_day is None:
             first_day = day
         elif day != first_day:
@@ -274,12 +276,13 @@ def _intraday_ndays_change_pct(series: IntradaySeries, last_px: float | None) ->
 
 def _intraday_day_close_line(series: IntradaySeries) -> str:
     """五日分时：每个交易日最后一个有效价 + 相对前一日收盘的涨跌。"""
+    code_id = series.symbol.provider_symbol or series.symbol.code
     last_by_day: dict[date, float] = {}
     order: list[date] = []
     for point in series.points:
         if point.price == 0.0:
             continue
-        day = point.ts.date()
+        day = get_session_anchor_date(code_id, now_bjt=point.ts) if code_id else point.ts.date()
         if day not in last_by_day:
             order.append(day)
         last_by_day[day] = point.price
@@ -297,6 +300,27 @@ def _intraday_day_close_line(series: IntradaySeries) -> str:
             parts.append(f"{label} {last}({pct:+.2f}%)")
         prev = last
     return "分日收盘: " + "  ".join(parts)
+
+
+def _format_signed_amount(value: float) -> str:
+    rounded = round(value, 3)
+    if rounded == 0.0:
+        return "0"
+    return f"{rounded:+.3f}".rstrip("0").rstrip(".")
+
+
+def _ext_quote_text(quote: Quote | None) -> str:
+    """延展时段报价文字（夜盘 / 盘前 / 盘后）；无延展数据时返回空串。"""
+    if quote is None or not quote.ext_session or quote.ext_price is None:
+        return ""
+    bits: list[str] = []
+    if quote.ext_change_pct is not None:
+        pct = round(quote.ext_change_pct, 2)
+        bits.append("0.00%" if pct == 0.0 else f"{pct:+.2f}%")
+    if quote.ext_change_amount is not None:
+        bits.append(_format_signed_amount(quote.ext_change_amount))
+    tail = f" ({', '.join(bits)})" if bits else ""
+    return f"{quote.ext_session}: {quote.ext_price}{tail}"
 
 
 def single_stock_text(
@@ -321,10 +345,12 @@ def single_stock_text(
                 last = item.points[-1].price if item.points else None
                 parts.append(f"{name}{short_tag}: 最新 {last}")
                 continue
+            ext_str = _ext_quote_text(q)
+            ext_suffix = f"  {ext_str}" if ext_str else ""
             parts.append(
                 f"{q.symbol.display_name}{short_tag}: 最新 {q.price}  "
                 f"涨跌幅 {q.change_pct}%  换手率 {q.turnover_rate}%  "
-                f"成交额 {q.amount}"
+                f"成交额 {q.amount}{ext_suffix}"
             )
         if not parts:
             return ""
@@ -343,9 +369,11 @@ def single_stock_text(
         if q is None:
             text = f"【{name} {span}行情】\n最新价: {last_px}  {ndays_bit}"
         else:
+            ext_line = _ext_quote_text(q)
+            ext_block = f"\n{ext_line}" if ext_line else ""
             text = (
                 f"【{q.symbol.display_name} {span}行情】\n"
-                f"最新价: {q.price}  {ndays_bit}  今日涨跌幅: {q.change_pct}%\n"
+                f"最新价: {q.price}  {ndays_bit}  今日涨跌幅: {q.change_pct}%{ext_block}\n"
                 f"最高价: {q.high}  最低价: {q.low}\n"
                 f"换手率: {q.turnover_rate}%  成交额: {q.amount}  "
                 f"成交量: {q.volume}"
@@ -358,9 +386,11 @@ def single_stock_text(
         if day_line:
             return text + "\n" + day_line
         return text
+    ext_line = _ext_quote_text(q)
+    ext_block = f"\n{ext_line}" if ext_line else ""
     text = (
         f"【{q.symbol.display_name} {span}行情】\n"
-        f"最新价: {q.price}  涨跌幅: {q.change_pct}%\n"
+        f"最新价: {q.price}  涨跌幅: {q.change_pct}%{ext_block}\n"
         f"开盘价: {q.prev_close}  "
         f"最高价: {q.high}  最低价: {q.low}\n"
         f"换手率: {q.turnover_rate}%  成交额: {q.amount}  "

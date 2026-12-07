@@ -57,6 +57,7 @@ feature（`stock_stockinfo` / `stock_ai_func` / …）import `parse_quote_payloa
 - **禁止**按品种中文名特判  
 - **禁止**把点按时钟贴到「次日会话模板」导致幽灵日  
 - 用 `time_range` + `_resolve_trend_absolute_datetimes` 的绝对时间路径  
+- 美股个股/ETF 23/5 以美东 20:00 切交易日；盘后 16:00–20:00 ET 仍归当日
 - 锁测：`test_intraday_align.py`  
 
 ## 9.6 插件加载只扫 `__init__.py`（S-5）
