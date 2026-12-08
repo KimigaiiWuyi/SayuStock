@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import asyncio
 from typing import Literal
 from pathlib import Path
@@ -530,3 +531,98 @@ def test_market_ranking_aliases_and_port_facade() -> None:
     with patch.object(mr, "get_market", return_value=_FakeMarket()):
         out = asyncio.run(mr.fetch_market_ranking("成交额", n=5))
     assert out["ok"] is True and out["items"][0]["code"] == "600519"
+
+
+def test_agent_nodes_routing_domain_prefixes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """能力代理 when_to_use / match_keywords 须带领域前缀，避免与框架内部节点抢路由。"""
+    from SayuStock.stock_agent import register_stock_agent, register_papertrade_agents
+    from SayuStock.stock_macro.agent import register_macro_event_agent
+    from gsuid_core.ai_core.agent_node import registry as node_reg
+    from gsuid_core.ai_core.capability_agents.profiles import register_builtin_profiles
+
+    monkeypatch.setattr(node_reg, "_NODES", {})
+    monkeypatch.setattr(node_reg, "_SHADOWED_NODES", {})
+
+    register_builtin_profiles()
+    builtin_ids = set(node_reg._NODES)
+    register_stock_agent()
+    register_papertrade_agents()
+    register_macro_event_agent()
+
+    plugin_nodes = [n for nid, n in node_reg._NODES.items() if nid not in builtin_ids]
+    assert len(plugin_nodes) >= 10
+
+    forbidden_keywords = {
+        "年报",
+        "月报",
+        "季报",
+        "周报",
+        "日报",
+        "复盘",
+        "决策",
+        "决策日志",
+        "深度报告",
+        "研究报告",
+        "一页纸报告",
+        "研报",
+        "写研报",
+        "自选分析",
+        "自选评级",
+        "技术面",
+        "估值",
+        "宏观环境",
+        "刷新自选池",
+        "写净值快照",
+        "看盘",
+    }
+    forbidden_when_tokens = {
+        "年报",
+        "月报",
+        "季报",
+        "周报",
+        "日报",
+        "复盘",
+        "复盘生成",
+        "决策",
+        "技术",
+        "新闻",
+        "情绪",
+        "纯记账",
+    }
+    seen_kw: dict[str, str] = {}
+    for node in plugin_nodes:
+        for kw in node.match_keywords:
+            low = kw.strip().lower()
+            assert low not in forbidden_keywords, f"{node.node_id} 含无域泛词: {kw}"
+            assert low not in seen_kw, f"重复 match_keyword {kw}: {seen_kw[low]} vs {node.node_id}"
+            seen_kw[low] = node.node_id
+        tokens = [t.strip() for t in re.split(r"[\s/、，,；;：:（）()+-]+", node.when_to_use) if t.strip()]
+        bad_tokens = [t for t in tokens if t in forbidden_when_tokens]
+        assert not bad_tokens, f"{node.node_id} when_to_use 含裸泛词: {bad_tokens}"
+
+    for generic_query in (
+        "帮我生成群聊月报",
+        "给我做一份个人年报总结",
+        "帮我复盘一下今天群聊内容",
+        "帮我做个方案决策",
+        "写一份游戏行业深度报告",
+        "常驻周年自选分析",
+        "看看项目决策日志",
+    ):
+        assert node_reg.match_off_roster_capability_nodes(generic_query) == [], generic_query
+    assert node_reg.match_capability_node("帮我生成群聊月报") == "internal_reporter"
+
+    for domain_query, expected_node in (
+        ("生成本月模拟盘月报", "papertrade_reporter_agent"),
+        ("看看今年模拟盘年报", "papertrade_reporter_agent"),
+        ("出一份持仓月报", "papertrade_reporter_agent"),
+        ("写一份茅台个股财报年报", "stock_report_agent"),
+        ("写一份半导体股票研报", "stock_report_agent"),
+        ("做一次今日大盘复盘", "stock_agent"),
+        ("帮我做自选股分析", "holdings_analysis_agent"),
+        ("查看模拟盘决策日志", "papertrade_summary_agent"),
+        ("执行模拟盘决策", "papertrade_decision_agent"),
+        ("模拟盘底部放量策略", "papertrade_decision_volume"),
+        ("执行宏观事件刷新", "macro_event_agent"),
+    ):
+        assert node_reg.match_capability_node(domain_query) == expected_node, domain_query

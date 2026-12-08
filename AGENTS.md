@@ -42,7 +42,7 @@ basedpyright --pythonpath <Core venv>/python
 - **行情与快讯**：业务侧只读 `get_market()` 与 `get_news_port()` 模型；禁读东财 `f*`，禁依赖 `utils/market/compat.py`（仅测试）；Port 错误是 `str`，禁传给 `build_*_render_data`；禁止 `web_search` 替代实时价。
 - **有图必有文字与显式告警**：`ai_return` / `_emit_ai_text` 必须在缓存命中 `return` 之前；HTML 页取数失败须经 `utils/warn_box.py` 标出并写入 `ai_return`。
 - **单源与注册**：指标单源 `utils/indicators.py`；渲染计算单源 `utils/render_data.py`；宏观提示词单源 `stock_macro/prompts.py`；模拟盘单源写 SQLModel（禁第二套账本）；新 `@sv` / `@ai_tools` 须在包 `__init__.py` 显式导入且 docstring 紧贴 `def`。
-- **代理边界**：`stock_agent` 仅做研究、严禁下单；宏观事件表全局一张；决策代理 prompt/工具为注册期常量，`prompt_block` 为建树快照。
+- **代理边界**：`stock_agent` 仅做研究、严禁下单；宏观事件表全局一张；决策代理 prompt/工具为注册期常量，`prompt_block` 为建树快照；`AgentNode` 的 `when_to_use` / `match_keywords` 须带领域前缀（如 `模拟盘年报`、`持仓月报`、`个股财报年报`、`股票复盘`），禁止裸写 `年报`、`月报`、`复盘`、`决策`、`深度报告` 等泛用词，以免在通用群聊/个人总结场景与框架内部报告节点竞争路由。
 
 ## Testing & 单元测试添加标准
 

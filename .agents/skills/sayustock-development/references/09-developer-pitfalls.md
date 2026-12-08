@@ -69,7 +69,7 @@ feature（`stock_stockinfo` / `stock_ai_func` / …）import `parse_quote_payloa
 
 `stock_papertrade/__init__.py` 注释已写明，照做。
 
-## 9.7 AI 工具 docstring 位置（S-6）
+## 9.7 AI 工具 docstring 与路由前缀（S-6）
 
 ```python
 @ai_tools()
@@ -82,6 +82,8 @@ async def bar(...):
     logger.info("...")
     """错误：这只是表达式，__doc__ 为 None，永远召不回。"""
 ```
+
+**`AgentNode` 路由词禁止无领域前缀**：`when_to_use` 与 `match_keywords` 必须带业务域限定（如 `模拟盘年报` / `持仓月报` / `个股财报年报` / `股票复盘` / `模拟盘决策`），**禁止裸写** `年报`、`月报`、`季报`、`复盘`、`决策`、`深度报告`、`研究报告`、`自选分析` 等泛用词；否则通用群聊/个人总结等场景会命中插件专用节点并与框架 `internal_reporter` / `research_agent` 竞争路由。
 
 ## 9.8 模拟盘双账本（S-7） / 流水与持仓分裂
 
@@ -201,6 +203,7 @@ if not isinstance(raw_data, KlineSeries):
 9. 新测试是否在**扁平（无 Core）与嵌套**下都能 collection？（至少本地跑一遍 CI indicators 三件套 + `pytest test/`）  
 10. 是否更新了本 SKILL 对应章节（若改了不变量 / CI 约定）？  
 11. 新图角是否走 `source_footer`，而不是写死「数据来源：东方财富」？  
+12. 新增/修改 `AgentNode` 的 `when_to_use` / `match_keywords` 是否均带领域前缀、无裸泛用词？  
 
 ## 9.18 历史问题速查
 

@@ -28,11 +28,11 @@ class VolumeExtremumStrategy(Strategy):
     id = "volume_extremum"
     name = "底部放量 / 顶部放量"
     description = (
-        "先用近 5 年月 K 粗筛是否在历史底部/顶部，过了再用日 K 确认局部区位和放量。顶底由函数算，不是 AI 主观判断。"
+        "先用近 5 年月 K 粗筛个股是否在历史底部/顶部，再用日 K 确认局部区位和放量；顶底由函数计算，非主观判断。"
     )
     agent_profile = "papertrade_decision_volume"
     extra_tools = VOLUME_RESEARCH_TOOLS
-    match_keywords = ("量能极值", "放量盘", "volume_extremum", "底部放量")
+    match_keywords = ("模拟盘量能极值", "模拟盘放量盘", "模拟盘底部放量", "volume_extremum")
 
     @property
     def param_specs(self) -> tuple[ParamSpec, ...]:

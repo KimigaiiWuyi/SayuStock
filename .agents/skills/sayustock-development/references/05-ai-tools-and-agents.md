@@ -70,12 +70,17 @@ async def get_vix_index(ctx: RunContext[ToolContext], …) -> str:
 
 | node_id | 用途 |
 |---------|------|
+| `holdings_analysis_agent` | 持仓综合分析（自选股/代码清单评级） |
+| `stock_report_agent` | 完整股票/板块研报与个股财报年报深度分析 |
 | `papertrade_setup_agent` | 建账 / Kanban 树，走 trigger `send_init_command` |
-| `papertrade_decision_agent` | 周期买卖决策 + 撮合写库 |
+| `papertrade_decision_agent` / `papertrade_decision_volume` | 周期买卖决策 + 撮合写库（按策略注册表生成） |
 | `papertrade_pool_refresh_agent` | 候选池轮换 |
 | `papertrade_snapshot_agent` | 收盘净值快照 |
-| `papertrade_reporter_agent` | 月度等复盘 |
-| `macro_event_agent`（`stock_macro/agent.py`） | 定时 / 手动联网复核宏观事件表、登记新大事；不下单 |
+| `papertrade_reporter_agent` | 模拟盘持仓速览图及模拟盘月报/季报/年报/持仓月报复盘 |
+| `papertrade_summary_agent` | 模拟盘明细汇总（账户+持仓+流水+决策日志） |
+| `macro_event_agent`（`stock_macro/agent.py`） | 定时 / 手动联网复核股市宏观事件表、登记新大事；不下单 |
+
+**路由前缀红线**：所有 `AgentNode` 的 `when_to_use` 与 `match_keywords` 必须带领域前缀（如 `模拟盘年报`、`持仓月报`、`个股财报年报`、`股票复盘`、`模拟盘决策`、`股票深度报告`），**严禁裸写** `年报`、`月报`、`季报`、`复盘`、`决策`、`深度报告`、`研究报告`、`自选分析` 等泛用词，以免在通用群聊或个人总结场景与框架内置节点（如 `internal_reporter` / `research_agent`）竞争路由。
 
 决策代理最终输出纪律：**用户侧播报由系统冒泡**；agent 侧常以 `<<NO_BROADCAST>>` 收尾（以源码为准）。
 

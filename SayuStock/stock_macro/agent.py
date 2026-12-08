@@ -63,11 +63,11 @@ def register_macro_event_agent() -> None:
             node_id=MACRO_EVENT_AGENT_ID,
             display_name="宏观事件复核代理",
             when_to_use=(
-                "定时或手动复核宏观重大事件表：联网查进行中事件的最新进展、判定是否盖棺定论、"
-                "登记新出现的关税/地缘/央行/油价类大事；不下单"
+                "定时或手动复核股市宏观重大事件表：联网查进行中宏观事件的最新进展、判定是否盖棺定论、"
+                "登记新出现的关税/地缘/央行/油价类宏观大事；不下单"
             ),
             prompt=MACRO_EVENT_AGENT_PROMPT,
-            match_keywords=["宏观事件刷新", "复核宏观事件", "macro_event_refresh"],
+            match_keywords=["宏观事件刷新", "复核宏观事件", "股市宏观事件", "macro_event_refresh"],
             tool_packs=[TASK_BASICS_PACK],
             tool_names=[
                 "macro_event_refresh_due",

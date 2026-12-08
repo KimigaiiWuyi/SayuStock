@@ -24,12 +24,21 @@ class MultiFactorStrategy(Strategy):
     id = "multi_factor"
     name = "多因子"
     description = (
-        "均衡打法：先宏观定档（钱多钱少 / 成长价值相 / 重大事件），再看技术 + 基本面 + 事件舆情；"
-        "AI 选股，买入必须带止损与宏观档位。"
+        "均衡打法：先股市宏观定档（流动性、成长价值相与宏观重大事件），"
+        "再看个股技术面、基本面与财经事件舆情选股，买入必须带止损止盈与宏观档位。"
     )
     agent_profile = "papertrade_decision_agent"
     extra_tools = MULTIFACTOR_RESEARCH_TOOLS
-    match_keywords = ("模拟盘", "模拟盘买", "模拟盘卖", "看盘", "决策", "虚拟盘", "papertrade")
+    match_keywords = (
+        "模拟盘决策",
+        "模拟盘买卖",
+        "模拟盘买",
+        "模拟盘卖",
+        "模拟盘看盘",
+        "模拟盘操盘",
+        "虚拟盘决策",
+        "papertrade_decision",
+    )
 
     @property
     def param_specs(self) -> tuple[ParamSpec, ...]:

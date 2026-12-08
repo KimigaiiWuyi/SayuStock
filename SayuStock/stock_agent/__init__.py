@@ -249,40 +249,45 @@ def register_stock_agent() -> None:
         AgentNode(
             node_id="stock_agent",
             display_name="股票研究分析代理",
-            # when_to_use 如实声明数据覆盖面（与所辖工具 covers 同源）：行情工具经
-            # 东财 suggest 解析，支持股票之外的指数/期货/现货贵金属（XAU 黄金）/外汇。
+            # when_to_use 如实声明数据覆盖面（与所辖工具 covers 同源），并带领域前缀防抢路由。
             when_to_use=(
-                "分析个股/指数/板块/期货/现货贵金属（黄金XAU、白银）/外汇/宏观的"
-                "实时行情、量价、K线技术面、估值财务；短问答式研究。"
-                "写完整研报请用 stock_report_agent。"
+                "分析个股/指数/板块/期货/现货贵金属（黄金XAU、白银）/外汇/股市宏观的"
+                "实时行情、量价关系、K线技术面、个股估值与个股财报；股票短问答式研究。"
+                "写完整股票研报请用 stock_report_agent。"
             ),
             prompt=STOCK_AGENT_PROMPT,
-            # match_keywords 仅作快路径加权信号；枚举之外的说法（XAU/伦敦金/纳指…）
-            # 由 agent_node.semantic_routing 的语义匹配兜底，不必穷举。
+            # match_keywords 仅作快路径加权信号且须带领域前缀；枚举外说法交 semantic_routing 兜底。
             match_keywords=[
                 "股票分析",
                 "个股分析",
-                "宏观环境",
+                "股票复盘",
+                "大盘复盘",
+                "个股复盘",
+                "股市宏观",
+                "宏观行情",
                 "宽基",
                 "量价关系",
-                "技术面",
-                "价值面",
-                "基本面",
-                "财务指标",
-                "估值",
+                "股票技术面",
+                "K线技术面",
+                "股票价值面",
+                "股票基本面",
+                "个股基本面",
+                "个股财报",
+                "股票财务指标",
+                "股票估值",
+                "个股估值",
                 "市净率",
                 "市销率",
                 "市盈率",
                 "支撑位",
                 "压力位",
                 "换手率",
-                "成交量",
-                "成交额",
-                "复盘",
+                "股票成交量",
+                "股市成交额",
                 "现货黄金",
                 "贵金属",
                 "黄金股",
-                "外汇",
+                "外汇行情",
                 "期货行情",
             ],
             tool_packs=[TASK_BASICS_PACK],
@@ -310,15 +315,17 @@ def register_stock_agent() -> None:
             node_id="holdings_analysis_agent",
             display_name="持仓综合分析代理",
             when_to_use=(
-                "用户命令「持仓分析」：对自选或给定代码列表做技术/新闻/情绪/资金/"
-                "基本面综合评级（只交 Markdown；出图由命令层委派 render_agent）"
+                "用户命令「持仓分析」：对自选股或指定股票代码清单做个股技术面、财经消息面、"
+                "市场情绪面、资金面与基本面综合评级（仅产出股票持仓分析 Markdown；"
+                "出图由命令层委派 render_agent）"
             ),
             prompt=HOLDINGS_ANALYSIS_PROMPT,
             match_keywords=[
                 "持仓分析",
-                "自选分析",
+                "股票持仓分析",
+                "自选股分析",
                 "持仓评级",
-                "自选评级",
+                "自选股评级",
                 "holdings_analysis",
             ],
             tool_packs=[TASK_BASICS_PACK],
@@ -331,19 +338,23 @@ def register_stock_agent() -> None:
             node_id="stock_report_agent",
             display_name="股票研报撰写代理",
             when_to_use=(
-                "撰写完整股票/板块研报、深度复盘长文、一页纸深度报告（只交 Markdown "
-                "事实包；出图由主人格委派 render_agent）；必须优先用插件行情/财务/"
-                "技术工具，web_search 仅辅助"
+                "撰写完整股票研报、板块研报、个股财报年报深度分析、股票深度复盘长文或"
+                "股票一页纸深度报告（只交股票研报 Markdown 事实包；出图由主人格委派 render_agent）；"
+                "必须优先用插件股票行情、个股财报与K线技术指标工具，web_search 仅辅助"
             ),
             prompt=STOCK_REPORT_AGENT_PROMPT,
             match_keywords=[
-                "写研报",
-                "研报",
+                "写股票研报",
                 "股票研报",
                 "个股研报",
-                "深度报告",
-                "研究报告",
-                "一页纸报告",
+                "板块研报",
+                "券商研报",
+                "个股财报年报",
+                "个股财报研报",
+                "股票深度报告",
+                "个股深度报告",
+                "股票研究报告",
+                "股票一页纸报告",
                 "stock_report",
             ],
             tool_packs=[TASK_BASICS_PACK],
@@ -825,9 +836,9 @@ def register_papertrade_agents() -> None:
         AgentNode(
             node_id="papertrade_setup_agent",
             display_name="模拟盘建账代理",
-            when_to_use="需要新建 / 补挂 模拟盘账户的 Kanban 心跳树",
+            when_to_use="新建或补挂模拟盘账户及其 Kanban 心跳树",
             prompt=PAPERTRADE_SETUP_PROMPT,
-            match_keywords=["模拟盘初始化", "建模拟盘账户"],
+            match_keywords=["模拟盘初始化", "建模拟盘账户", "papertrade_setup"],
             tool_packs=[TASK_BASICS_PACK],
             tool_names=[
                 # 仅 query 自检；写操作（建账户 + 挂 Kanban）一律走 trigger
@@ -848,7 +859,7 @@ def register_papertrade_agents() -> None:
             AgentNode(
                 node_id=strat.agent_profile,
                 display_name=f"模拟盘决策代理（{strat.name}）",
-                when_to_use=strat.description,
+                when_to_use=f"模拟盘「{strat.name}」策略买卖决策：{strat.description}",
                 prompt=PAPERTRADE_DECISION_PROMPT + (f"\n\n{extra}" if extra else ""),
                 match_keywords=list(strat.match_keywords),
                 tool_packs=[TASK_BASICS_PACK],
@@ -860,11 +871,11 @@ def register_papertrade_agents() -> None:
             node_id="papertrade_pool_refresh_agent",
             display_name="模拟盘候选池轮换代理",
             when_to_use=(
-                "模拟盘周期性轮换候选池：淘汰旧标的 + 补蓝筹底仓 + "
-                "行业/概念/热股/涨跌榜/成交额/高ROE质量/新闻多源动量；仅轮换，不下单"
+                "模拟盘周期性轮换股票候选池：淘汰旧标的、补充蓝筹底仓与"
+                "行情多源动量标的（板块/热股/涨跌榜/成交额/高ROE/财经快讯）；仅轮换候选池，不下单"
             ),
             prompt=PAPERTRADE_POOL_REFRESH_PROMPT,
-            match_keywords=["模拟盘刷新候选池", "刷新自选池", "papertrade_pool_refresh"],
+            match_keywords=["模拟盘刷新候选池", "模拟盘候选池轮换", "模拟盘刷新自选池", "papertrade_pool_refresh"],
             tool_packs=[TASK_BASICS_PACK],
             tool_names=[
                 # 仅只读 + 刷新两个极简工具，不挂任何交易/决策/持仓写入工具
@@ -878,9 +889,11 @@ def register_papertrade_agents() -> None:
         AgentNode(
             node_id="papertrade_snapshot_agent",
             display_name="模拟盘收盘快照代理",
-            when_to_use="模拟盘收盘后写当日净值快照（现金 + 持仓市值 → total_equity/pnl）；纯记账，不下单",
+            when_to_use=(
+                "模拟盘收盘后写入当日模拟盘净值快照（现金 + 持仓市值 → total_equity/pnl）；仅模拟盘净值记账，不下单"
+            ),
             prompt=PAPERTRADE_SNAPSHOT_PROMPT,
-            match_keywords=["模拟盘收盘快照", "写净值快照", "papertrade_snapshot"],
+            match_keywords=["模拟盘收盘快照", "模拟盘净值快照", "写模拟盘净值快照", "papertrade_snapshot"],
             tool_packs=[TASK_BASICS_PACK],
             tool_names=[
                 "papertrade_snapshot_write",
@@ -892,19 +905,24 @@ def register_papertrade_agents() -> None:
             node_id="papertrade_reporter_agent",
             display_name="模拟盘复盘代理",
             when_to_use=(
-                "模拟盘当前持仓 / 盈亏 / 账户汇总查询；持仓简图出图；"
-                "以及月报 / 季报 / 年报 / 复盘生成"
+                "模拟盘当前持仓、模拟盘盈亏与模拟盘账户汇总查询；模拟盘持仓简图出图；"
+                "以及模拟盘月报 / 模拟盘季报 / 模拟盘年报 / 持仓月报 / 模拟盘持仓复盘生成"
                 "（权威数据走 papertrade_holdings_image / position_list / account_query，"
                 "禁止用 state/record 旧快照代答）"
             ),
             prompt=PAPERTRADE_REPORTER_PROMPT,
             match_keywords=[
                 "模拟盘月报",
+                "模拟盘季报",
+                "模拟盘年报",
+                "持仓月报",
                 "模拟盘复盘",
+                "持仓复盘",
                 "papertrade 复盘",
                 "模拟盘持仓",
                 "模拟盘盈亏",
                 "你的模拟盘",
+                "模拟盘账户汇总",
                 "当前持仓",
                 "持仓盈亏",
                 "虚拟盘持仓",
@@ -927,22 +945,21 @@ def register_papertrade_agents() -> None:
             node_id="papertrade_summary_agent",
             display_name="模拟盘明细汇总代理",
             when_to_use=(
-                "详细总结模拟盘当前情况（账户+持仓+流水+决策日志）并交 Markdown 事实包；"
-                "主人格再委派 render_agent 出图。需要流水与决策明细时优先本节点，"
-                "不要只用持仓简图。"
+                "详细总结模拟盘当前情况（模拟盘账户、持仓、交易流水与决策日志）并交模拟盘明细 Markdown 事实包；"
+                "主人格再委派 render_agent 出图。需要模拟盘交易流水与模拟盘决策明细时优先本节点，"
+                "不要只用模拟盘持仓简图。"
             ),
             prompt=PAPERTRADE_SUMMARY_PROMPT,
             match_keywords=[
                 "模拟盘详细总结",
                 "模拟盘情况",
                 "模拟盘流水",
-                "模拟盘决策",
+                "模拟盘决策日志",
                 "模拟盘汇总",
                 "详细总结模拟盘",
                 "papertrade 总结",
                 "papertrade_summary",
                 "虚拟盘流水",
-                "决策日志",
             ],
             tool_packs=[TASK_BASICS_PACK],
             tool_names=[
