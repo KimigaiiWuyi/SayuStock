@@ -925,11 +925,8 @@ async def draw_papertrade_summary(account_id: int) -> bytes | str:
     monthly_svg = build_monthly_bars_svg(bars)
 
     rows = [_summary_row(item) for item in summaries]
-    shown, rest = rows[:15], rows[15:]
     note = ""
-    if rest:
-        note = f"其余 {len(rest)} 只盈亏较小的票未列出。带 * 的盈亏缺最新现价，只统计已实现部分。"
-    elif any(item.has_unpriced for item in summaries):
+    if any(item.has_unpriced for item in summaries):
         note = "带 * 的盈亏缺最新现价，只统计已实现部分。"
 
     stat_lines = [
@@ -951,7 +948,7 @@ async def draw_papertrade_summary(account_id: int) -> bytes | str:
         equity_svg=equity_svg,
         equity_caption=equity_caption,
         monthly_svg=monthly_svg,
-        stock_rows=shown,
+        stock_rows=rows,
         stocks_title="按票汇总（按盈亏降序）",
         note=note,
         failures=failures,
