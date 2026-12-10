@@ -21,6 +21,7 @@ _HEADERS = {
 }
 QUOTE_URL = "https://qt.gtimg.cn/q="
 FQKLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+HKFQKLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get"
 MKLINE_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
 MINUTE_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
 FDAYS_URL = "https://web.ifzq.gtimg.cn/appstock/app/day/query"
@@ -78,6 +79,16 @@ async def fetch_fqkline(symbol: str, unit: str, datalen: int) -> object | str:
     """日/周/月 K（前复权）；unit ∈ day|week|month。"""
     params = {"param": f"{symbol},{unit},,,{datalen},qfq"}
     payload = await _get_json(FQKLINE_URL, params)
+    if isinstance(payload, MarketError):
+        return payload.message
+    return payload
+
+
+@async_file_cache(market="{symbol}", sector="tencent-hk-kline-{unit}", suffix="json", sp="{datalen}", minutes=2)
+async def fetch_hk_fqkline(symbol: str, unit: str, datalen: int) -> object | str:
+    """港股日/周/月 K（前复权，独立端点，标准 fqkline 对港股返回 WAF 501）。"""
+    params = {"param": f"{symbol},{unit},,,{datalen},qfq"}
+    payload = await _get_json(HKFQKLINE_URL, params)
     if isinstance(payload, MarketError):
         return payload.message
     return payload

@@ -37,8 +37,13 @@ def tencent_quote_only(secid: str) -> bool:
     return secid in _TENCENT_QUOTE_ONLY
 
 
+def is_tencent_hk_stock(qt_sym: str) -> bool:
+    """港股个股/ETF（hk + 纯数字代码），区别于港股指数 hkHSI。"""
+    return qt_sym.startswith("hk") and qt_sym[2:].isdigit()
+
+
 def tencent_symbol_from_secid(secid: str) -> str | None:
-    """东财 secid → 腾讯符号：1.600519→sh600519，0.920000→bj920000，105.QQQ→usQQQ。
+    """东财 secid → 腾讯符号：1.600519→sh600519，0.920000→bj920000，116.03900→hk03900。
 
     北交所 secid 与深市同为 ``0.`` 前缀，但腾讯行情用 ``bj`` 符号
     （``sz920000`` 返回空值）；不区分会把北交所股票误报成「不存在」。
@@ -55,6 +60,8 @@ def tencent_symbol_from_secid(secid: str) -> str | None:
         return None
     if prefix == "0":
         return f"bj{code}" if code.startswith(BJ_CODE_PREFIXES) else f"sz{code}"
+    if prefix == "116" and code.isdigit():
+        return f"hk{code}"
     if prefix in ("105", "106", "107", "153"):
         # 美股纳斯达克/纽交所/美交所/粉单；腾讯仅盘口可用（K线/分时无数据）
         return f"us{code}"
@@ -76,12 +83,11 @@ def _f(parts: Sequence[str], idx: int) -> float | None:
         return None
 
 
-def _a_share_volume_scale(code: str) -> float:
-    """科创板 688 腾讯成交量单位为股，主板/ETF/指数为手（2026-11-26 实盘核验：
-
-    sh688001 盘口量与分时累计量、成交额/量≈现价均只在「股」口径下自洽）。
-    """
-    return 1.0 if code.startswith("688") else 100.0
+def _a_share_volume_scale(code: str, *, tencent_symbol: str = "") -> float:
+    """科创板 688 与港股个股腾讯成交量单位均为股，主板/ETF/指数为手。"""
+    if is_tencent_hk_stock(tencent_symbol) or code.startswith("688"):
+        return 1.0
+    return 100.0
 
 
 def parse_qt_line(
@@ -296,6 +302,68 @@ def parse_qt_line_hf(line: str, *, symbol: SymbolRef) -> Quote | MarketError:
     )
 
 
+def parse_qt_line_hk_stock(line: str, *, symbol: SymbolRef) -> Quote | MarketError:
+    """港股个股/ETF ~ 行（实采 hk03900/hk00700/hk00100 与东财交叉核验）。
+
+    列序：1 名称, 3 现价, 4 昨收, 5 今开, 30 时间(YYYY/MM/DD HH:MM:SS),
+    31 涨跌, 32 涨跌%, 33 高, 34 低, 36 量(股), 37 额(港元),
+    44 流通市值(亿港元), 45 总市值(亿港元), 57 PE(TTM), 58 PB, 59 换手%。
+    """
+    parts = line.split("~")
+    if len(parts) < 38:
+        return parse_error("腾讯港股盘口字段不足", provider=PROVIDER)
+    name = parts[1].strip() or symbol.name
+    price = _f(parts, 3)
+    prev_close = _f(parts, 4)
+    open_px = _f(parts, 5)
+    if price is None or price == 0.0:
+        price = prev_close or open_px
+    if price is None:
+        return parse_error("腾讯港股盘口缺少现价", provider=PROVIDER)
+    if price <= 0:
+        return empty_error("腾讯港股盘口无有效报价", provider=PROVIDER)
+    as_of = None
+    raw_ts = parts[30].strip() if len(parts) > 30 else ""
+    if raw_ts:
+        try:
+            as_of = datetime.strptime(raw_ts, "%Y/%m/%d %H:%M:%S")
+        except ValueError:
+            as_of = None
+    float_cap_yi = _f(parts, 44)
+    total_cap_yi = _f(parts, 45)
+    pe = _f(parts, 57)
+    if pe is None:
+        pe = _f(parts, 39)
+    return Quote(
+        symbol=SymbolRef(
+            code=symbol.code,
+            name=name,
+            asset_class=symbol.asset_class,
+            exchange=symbol.exchange,
+            provider_symbol=symbol.provider_symbol,
+            sec_type=symbol.sec_type,
+        ),
+        price=price,
+        open=open_px,
+        high=_f(parts, 33),
+        low=_f(parts, 34),
+        prev_close=prev_close,
+        change_pct=_f(parts, 32),
+        change_amount=_f(parts, 31),
+        volume=_f(parts, 36),
+        amount=_f(parts, 37),
+        turnover_rate=_f(parts, 59),
+        pe=pe,
+        pb=_f(parts, 58),
+        market_cap=total_cap_yi * 100000000.0 if total_cap_yi is not None else None,
+        float_market_cap=float_cap_yi * 100000000.0 if float_cap_yi is not None else None,
+        industry=None,
+        limit_up=None,
+        limit_down=None,
+        as_of=as_of,
+    )
+
+
 def parse_qt_line_hk(line: str, *, symbol: SymbolRef) -> Quote | MarketError:
     """港股指数 ~ 行。2026-10-09 hkHSI。价位列与 A 股相同，量额不是手/万。"""
     parts = line.split("~")
@@ -380,8 +448,26 @@ def _parse_bar_ts(raw: str) -> datetime | None:
     return None
 
 
-def _bars_from_rows(rows: Sequence[Any], *, vol_scale: float = 100.0) -> list[Bar]:
-    """腾讯 K 行 [时间,开,收,高,低,量(手/688 为股),...] → Bar。注意列序为开、收、高、低。"""
+def _opt_row_float(row: Sequence[Any], idx: int) -> float | None:
+    if idx >= len(row):
+        return None
+    raw = row[idx]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        return None
+    return val if isfinite(val) else None
+
+
+def _bars_from_rows(
+    rows: Sequence[Any],
+    *,
+    vol_scale: float = 100.0,
+    hk_extras: bool = False,
+) -> list[Bar]:
+    """腾讯 K 行 [时间,开,收,高,低,量(手/688·港股为股),...] → Bar。注意列序为开、收、高、低。"""
     bars: list[Bar] = []
     for row in rows:
         if not isinstance(row, (list, tuple)) or len(row) < 6:
@@ -397,6 +483,9 @@ def _bars_from_rows(rows: Sequence[Any], *, vol_scale: float = 100.0) -> list[Ba
             volume_raw = float(row[5])
         except (TypeError, ValueError):
             continue
+        # hkfqkline 扩展列：[7]=换手%，[8]=成交额(万港元)
+        turnover_rate = _opt_row_float(row, 7) if hk_extras else None
+        amount_wan = _opt_row_float(row, 8) if hk_extras else None
         bars.append(
             Bar(
                 ts=ts,
@@ -405,11 +494,11 @@ def _bars_from_rows(rows: Sequence[Any], *, vol_scale: float = 100.0) -> list[Ba
                 low=low,
                 close=close,
                 volume=volume_raw * vol_scale,
-                amount=None,
+                amount=amount_wan * 10000.0 if amount_wan is not None else None,
                 amplitude=None,
                 change_pct=None,
                 change_amount=None,
-                turnover_rate=None,
+                turnover_rate=turnover_rate,
             )
         )
     return bars
@@ -444,7 +533,11 @@ def parse_kline_payload(
     rows = _payload_rows(payload, tencent_symbol, unit)
     if isinstance(rows, MarketError):
         return rows
-    bars = _bars_from_rows(rows, vol_scale=_a_share_volume_scale(symbol.code))
+    bars = _bars_from_rows(
+        rows,
+        vol_scale=_a_share_volume_scale(symbol.code, tencent_symbol=tencent_symbol),
+        hk_extras=is_tencent_hk_stock(tencent_symbol),
+    )
     if not bars:
         return empty_error("腾讯K线解析后为空", provider=PROVIDER)
     return KlineSeries(symbol=symbol, period=period, bars=tuple(bars), adjusted=adjusted)
@@ -524,7 +617,7 @@ def parse_minute_payload(
     rows = _minute_rows(payload, tencent_symbol)
     if isinstance(rows, MarketError):
         return rows
-    vol_scale = _a_share_volume_scale(symbol.code)
+    vol_scale = _a_share_volume_scale(symbol.code, tencent_symbol=tencent_symbol)
     points: list[IntradayPoint] = []
     open_px: float | None = None
     day_high: float | None = None
@@ -618,8 +711,9 @@ def _parse_day_minute_rows(
     *,
     trade_date: str,
     vol_scale: float,
+    max_hhmm: str = "1500",
 ) -> list[IntradayPoint]:
-    """单日 "HHMM price 累计量 [累计额]" → 分钟差分点列（过滤 15:00 后盘后固定价）。"""
+    """单日 "HHMM price 累计量 [累计额]" → 分钟差分点列（过滤收盘后固定价）。"""
     points: list[IntradayPoint] = []
     open_px: float | None = None
     day_high: float | None = None
@@ -631,7 +725,7 @@ def _parse_day_minute_rows(
         if len(parts) < 3:
             continue
         hhmm = parts[0].strip()
-        if len(hhmm) != 4 or not hhmm.isdigit() or hhmm > "1500":
+        if len(hhmm) != 4 or not hhmm.isdigit() or hhmm > max_hhmm:
             continue
         try:
             price = float(parts[1])
@@ -701,13 +795,14 @@ def parse_fdays_payload(
     sorted_dates = sorted(by_date)
     limit = 5 if ndays > 5 else max(2, ndays)
     selected_dates = sorted_dates[-limit:]
-    vol_scale = _a_share_volume_scale(symbol.code)
+    vol_scale = _a_share_volume_scale(symbol.code, tencent_symbol=tencent_symbol)
+    max_hhmm = "1600" if is_tencent_hk_stock(tencent_symbol) else "1500"
     all_points: list[IntradayPoint] = []
     valid_days: list[tuple[str, float | None]] = []
     for date_key in selected_dates:
         prec, rows = by_date[date_key]
         trade_date = f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}"
-        day_points = _parse_day_minute_rows(rows, trade_date=trade_date, vol_scale=vol_scale)
+        day_points = _parse_day_minute_rows(rows, trade_date=trade_date, vol_scale=vol_scale, max_hhmm=max_hhmm)
         if day_points:
             valid_days.append((date_key, prec))
             all_points.extend(day_points)

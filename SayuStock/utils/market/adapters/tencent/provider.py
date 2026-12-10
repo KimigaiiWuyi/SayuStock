@@ -1,4 +1,4 @@
-"""腾讯财经 MarketDataPort：A股票/指数/ETF 备用源；美股仅盘口（K线/分时无数据）。"""
+"""腾讯财经 MarketDataPort：A股/港股个股备用源；美股/港指/外盘仅盘口。"""
 
 from __future__ import annotations
 
@@ -14,13 +14,23 @@ from .parse import (
     parse_qt_line_hk,
     parse_qt_line_us,
     tencent_quote_only,
+    is_tencent_hk_stock,
     parse_fdays_payload,
     parse_kline_payload,
     parse_minute_payload,
+    parse_qt_line_hk_stock,
     tencent_symbol_from_secid,
 )
 from .._base import PartialMarketData, resolve_em_symbol, run_quote_batches, resolve_em_symbol_safe
-from .client import PROVIDER, fetch_fdays, fetch_minute, fetch_mkline, fetch_fqkline, fetch_qt_lines
+from .client import (
+    PROVIDER,
+    fetch_fdays,
+    fetch_minute,
+    fetch_mkline,
+    fetch_fqkline,
+    fetch_qt_lines,
+    fetch_hk_fqkline,
+)
 from ...enums import KlinePeriod
 from ...errors import MarketError, not_found, empty_error, unsupported, network_error
 from ...models import Quote, SymbolRef, KlineSeries, IntradaySeries
@@ -64,7 +74,9 @@ def _parse_us_or_cn(line: str, *, qt_sym: str, symbol: SymbolRef) -> Quote | Mar
         return parse_qt_line_hf(line, symbol=symbol)
     if qt_sym.startswith(("fx", "wh")):
         return parse_qt_line_fx(line, symbol=symbol)
-    if qt_sym.startswith("hk") and not qt_sym[2:].isdigit():
+    if qt_sym.startswith("hk"):
+        if is_tencent_hk_stock(qt_sym):
+            return parse_qt_line_hk_stock(line, symbol=symbol)
         return parse_qt_line_hk(line, symbol=symbol)
     if qt_sym.startswith("us"):
         return parse_qt_line_us(line, symbol=symbol)
@@ -230,11 +242,17 @@ class TencentMarketData(PartialMarketData):
             datalen = max(datalen, (end_d - start).days)
         datalen = min(datalen, 2000)
         if minute_unit is not None:
+            if is_tencent_hk_stock(qt_sym):
+                return unsupported("腾讯港股不支持分钟K线", provider=PROVIDER)
             payload = await fetch_mkline(qt_sym, minute_unit, datalen)
             adjusted = False
         else:
             assert daily_unit is not None
-            payload = await fetch_fqkline(qt_sym, daily_unit, datalen)
+            payload = (
+                await fetch_hk_fqkline(qt_sym, daily_unit, datalen)
+                if is_tencent_hk_stock(qt_sym)
+                else await fetch_fqkline(qt_sym, daily_unit, datalen)
+            )
             adjusted = True
         if isinstance(payload, str):
             return network_error(payload, provider=PROVIDER)

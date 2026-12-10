@@ -108,10 +108,7 @@ header_simple = {
 request_header = {
     "Accept": "*/*",
     "Accept-Language": AL,
-    "Dnt": "1",
-    # "Host": "push2his.eastmoney.com",
-    "upgrade-insecure-requests": "1",
-    "sec-fetch-user": "?1",
+    "Referer": "https://quote.eastmoney.com/",
 }
 
 

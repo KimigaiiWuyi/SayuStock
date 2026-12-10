@@ -23,6 +23,13 @@ _HEADERS = {
 HQ_URL = "https://hq.sinajs.cn/list="
 KLINE_URL = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
 MINLINE_URL = "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20t=/CN_MinlineService.getMinlineData"
+GLOBAL_FUTURES_MINLINE_URL = (
+    "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20t=/GlobalFuturesService.getGlobalFuturesMinLine"
+)
+GLOBAL_FUTURES_DAILY_URL = (
+    "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20t=/GlobalFuturesService.getGlobalFuturesDailyKLine"
+)
+GLOBAL_FUTURES_MINK_URL = "https://gu.sina.cn/ft/api/jsonp.php/var%20t=/GlobalService.getMink"
 US_DAILY_URL = "https://stock.finance.sina.com.cn/usstock/api/json_v2.php/US_MinKService.getDailyK"
 US_MINK_URL = "https://stock.finance.sina.com.cn/usstock/api/json_v2.php/US_MinKService.getMinK"
 NODE_URL = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
@@ -136,21 +143,62 @@ async def fetch_us_mink(symbol: str, type_: int) -> list[object] | str:
     return payload
 
 
-@async_file_cache(market="{symbol}", sector="sina-minline", suffix="json", minutes=1)
-async def fetch_minline(symbol: str) -> object | str:
-    text = await _get_text(MINLINE_URL, {"symbol": symbol})
-    if isinstance(text, MarketError):
-        return text.message
+def _parse_jsonp(text: str, label: str) -> object | str:
     start = text.find("(")
     end = text.rfind(")")
     if start < 0 or end <= start:
-        return "新浪分时响应无数据"
+        return f"新浪{label}响应无数据"
     import json
 
     try:
         return json.loads(text[start + 1 : end])
     except ValueError:
-        return "新浪分时 JSON 无效"
+        return f"新浪{label} JSON 无效"
+
+
+@async_file_cache(market="{symbol}", sector="sina-minline", suffix="json", minutes=1)
+async def fetch_minline(symbol: str) -> object | str:
+    text = await _get_text(MINLINE_URL, {"symbol": symbol})
+    if isinstance(text, MarketError):
+        return text.message
+    return _parse_jsonp(text, "分时")
+
+
+@async_file_cache(market="{symbol}", sector="sina-gf-minline", suffix="json", minutes=1)
+async def fetch_global_futures_minline(symbol: str) -> object | str:
+    """外盘期货/现货当日分时（伦敦金 XAU、白银 XAG、原油 CL、伦铜 CAD）。"""
+    text = await _get_text(GLOBAL_FUTURES_MINLINE_URL, {"symbol": symbol})
+    if isinstance(text, MarketError):
+        return text.message
+    return _parse_jsonp(text, "外盘分时")
+
+
+@async_file_cache(market="{symbol}", sector="sina-gf-daily", suffix="json", minutes=2)
+async def fetch_global_futures_daily(symbol: str) -> list[object] | str:
+    """外盘期货/现货日 K（全量历史，字段 date/open/high/low/close/volume）。"""
+    text = await _get_text(GLOBAL_FUTURES_DAILY_URL, {"symbol": symbol})
+    if isinstance(text, MarketError):
+        return text.message
+    parsed = _parse_jsonp(text, "外盘日K")
+    if isinstance(parsed, str):
+        return parsed
+    if not isinstance(parsed, list):
+        return "新浪外盘日K响应非列表"
+    return parsed
+
+
+@async_file_cache(market="{symbol}", sector="sina-gf-mink-{type_}", suffix="json", minutes=2)
+async def fetch_global_futures_mink(symbol: str, type_: int) -> list[object] | str:
+    """外盘期货/现货分钟 K（type_=5/15/30/60，北京时间，最多 1023 根）。"""
+    text = await _get_text(GLOBAL_FUTURES_MINK_URL, {"symbol": symbol, "type": str(type_)})
+    if isinstance(text, MarketError):
+        return text.message
+    parsed = _parse_jsonp(text, "外盘分钟K")
+    if isinstance(parsed, str):
+        return parsed
+    if not isinstance(parsed, list):
+        return "新浪外盘分钟K响应非列表"
+    return parsed
 
 
 @async_file_cache(

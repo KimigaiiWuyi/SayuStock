@@ -197,7 +197,7 @@ class EastMoneyMarketData:
             return code_info
         secid = get_full_security_code(code_info[0])
         sec_type = code_info[2]
-        raw = await EASTMONEY_REQUESTER.get_single_stock(secid, sec_type)
+        raw = await EASTMONEY_REQUESTER.get_single_stock_quote(secid, sec_type)
         if isinstance(raw, str):
             return (
                 not_found(raw, provider=PROVIDER)
@@ -251,6 +251,8 @@ class EastMoneyMarketData:
             # 时不能降级为只有点列而无 quote 的半成品：否则调度器误判东财已交付，阻断
             # 顺延至腾讯/新浪（后续源均能同时交付完整分时与盘口报价）。
             if isinstance(raw, str):
+                if raw == "东财分时暂无数据":
+                    return empty_error(raw, provider=PROVIDER)
                 return (
                     not_found(raw, provider=PROVIDER)
                     if "找不到" in raw or "未" in raw
@@ -259,6 +261,10 @@ class EastMoneyMarketData:
             return empty_error("东财单日分时缺少盘口行情", provider=PROVIDER)
 
         trends_only = await EASTMONEY_REQUESTER.get_stock_trends(secid, ndays=days)
+        if isinstance(trends_only, str):
+            if trends_only == ErroText["notStock"]:
+                return empty_error("东财分时暂无数据", provider=PROVIDER)
+            return network_error(trends_only, provider=PROVIDER)
         series = parse_intraday_from_trends_list(trends_only, symbol, quote, ndays=days)
         if days > 1 and isinstance(series, IntradaySeries) and series.points:
             ref = await self._window_prev_close(query, series.points[0].ts.date())

@@ -103,6 +103,14 @@ _EM_ATTEMPT_TIMEOUT_S = 10
 _EM_HIGHDEC_ATTEMPT_TIMEOUT_S = 7.5
 _EM_HIGHDEC_FAIL_THRESHOLD = 2
 _EM_HIGHDEC_COOLDOWN_S = 180.0
+_EM_PUSH_FAIL_THRESHOLD = 3
+_EM_PUSH_COOLDOWN_S = 30.0
+
+
+def _format_em_error(code: int) -> str:
+    if code == -400016:
+        return "[SayuStock] 请求失败（连接断开/限流 -400016）"
+    return f"[SayuStock] 请求错误, 错误码: {code}！"
 
 
 class EastMoneyStockItem(TypedDict):
@@ -136,6 +144,53 @@ class EastMoneyRequester:
         self.preferred_push_domain: Literal["push2", "push2delay"] = "push2"
         self._highdec_fail_streak = 0
         self._highdec_cooldown_until = 0.0
+        self._push_fail_streak = 0
+        self._push_cooldown_until = 0.0
+        self._pushhis_fail_streak = 0
+        self._pushhis_cooldown_until = 0.0
+
+    @staticmethod
+    def _push_group(url: str) -> Optional[Literal["push", "pushhis"]]:
+        if "push2his.eastmoney.com" in url:
+            return "pushhis"
+        if "push2.eastmoney.com" in url or "push2delay.eastmoney.com" in url or "push2highdec.eastmoney.com" in url:
+            return "push"
+        return None
+
+    def _is_group_cooling(self, group: Optional[Literal["push", "pushhis"]]) -> bool:
+        now = time.monotonic()
+        if group == "push":
+            return now < self._push_cooldown_until
+        if group == "pushhis":
+            return now < self._pushhis_cooldown_until
+        return False
+
+    def _record_group_success(self, group: Optional[Literal["push", "pushhis"]]) -> None:
+        if group == "push":
+            self._push_fail_streak = 0
+            self._push_cooldown_until = 0.0
+        elif group == "pushhis":
+            self._pushhis_fail_streak = 0
+            self._pushhis_cooldown_until = 0.0
+
+    def _record_group_failure(
+        self,
+        group: Optional[Literal["push", "pushhis"]],
+        *,
+        immediate: bool = False,
+    ) -> None:
+        if group == "push":
+            self._push_fail_streak = _EM_PUSH_FAIL_THRESHOLD if immediate else self._push_fail_streak + 1
+            if self._push_fail_streak >= _EM_PUSH_FAIL_THRESHOLD:
+                self._push_cooldown_until = time.monotonic() + _EM_PUSH_COOLDOWN_S
+                logger.warning(
+                    f"[SayuStock][EM] push2/push2delay 连续失败，冷却 {_EM_PUSH_COOLDOWN_S:.0f}s 让源链快速顺延"
+                )
+        elif group == "pushhis":
+            self._pushhis_fail_streak = _EM_PUSH_FAIL_THRESHOLD if immediate else self._pushhis_fail_streak + 1
+            if self._pushhis_fail_streak >= _EM_PUSH_FAIL_THRESHOLD:
+                self._pushhis_cooldown_until = time.monotonic() + _EM_PUSH_COOLDOWN_S
+                logger.warning(f"[SayuStock][EM] push2his 连续失败，冷却 {_EM_PUSH_COOLDOWN_S:.0f}s 让源链快速顺延")
 
     def _record_highdec_failure(self) -> None:
         self._highdec_fail_streak += 1
@@ -182,6 +237,11 @@ class EastMoneyRequester:
         """
         logger.debug(f"[SayuStock][EM] 请求: {url}")
         logger.debug(f"[SayuStock][EM] Params: {params}")
+
+        group = self._push_group(url)
+        if self._is_group_cooling(group):
+            logger.debug(f"[SayuStock][EM] {group} 冷却中，快速顺延其他源: {url}")
+            return -400016
 
         request_headers = dict(header)
         if url.startswith(
@@ -258,18 +318,22 @@ class EastMoneyRequester:
                             self._update_preferred_domain(req_url)
                             if not is_last:
                                 continue
+                            self._record_group_failure(group)
                             return -999
                         if isinstance(raw_data, int):
                             self._update_preferred_domain(req_url)
                             if not is_last:
                                 continue
+                            self._record_group_failure(group)
                             return raw_data
                         # 限流码换域名没用，立刻交给源链。再试 push2delay 会吃掉备用源的时间。
                         if isinstance(raw_data, dict) and "rc" in raw_data and raw_data["rc"] == -400016:
                             logger.warning(f"[SayuStock][EM] 限流 -400016，不再重试备用域名: {req_url}")
+                            self._record_group_failure(group, immediate=True)
                             return -400016
                         if "push2highdec.eastmoney.com" in req_url:
                             self._record_highdec_success()
+                        self._record_group_success(group)
                         return raw_data
                 except ServerDisconnectedError:
                     logger.warning(f"[SayuStock][EM] 请求 {req_url} 连接断开。")
@@ -285,6 +349,7 @@ class EastMoneyRequester:
                 finally:
                     self.now_queue -= 1
                 if is_last:
+                    self._record_group_failure(group)
                     return -400016
                 if urls[idx + 1] == req_url:
                     logger.warning(f"[SayuStock][EM] 请求 {req_url} 失败, 准备重试...")
@@ -409,7 +474,7 @@ class EastMoneyRequester:
         resp = await self.stock_request(url, params=params)
 
         if isinstance(resp, int):
-            return f"[SayuStock] 请求错误, 错误码: {resp}！"
+            return _format_em_error(resp)
         if resp["data"] is None:
             return ErroText["notStock"]
 
@@ -470,13 +535,14 @@ class EastMoneyRequester:
         url, params = self._stock_quote_request(sec_id)
         resp = await self.stock_request(url, "GET", params=params)
         if isinstance(resp, int):
-            return f"[SayuStock] 请求错误, 错误码: {resp}！"
+            return _format_em_error(resp)
         if resp["data"] is None:
             return ErroText["notStock"]
 
         trends = await self.get_stock_trends(sec_id)
-        if not isinstance(trends, str):
-            resp["trends"] = trends
+        if isinstance(trends, str):
+            return "东财分时暂无数据" if trends == ErroText["notStock"] else trends
+        resp["trends"] = trends
         resp["data"]["f58"] = f"{resp['data']['f58']} ({sec_type})"
         return resp
 
@@ -486,7 +552,7 @@ class EastMoneyRequester:
         url, params = self._stock_quote_request(sec_id)
         resp = await self.stock_request(url, "GET", params=params)
         if isinstance(resp, int):
-            return f"[SayuStock] 请求错误, 错误码: {resp}！"
+            return _format_em_error(resp)
         if resp["data"] is None:
             return ErroText["notStock"]
         resp["data"]["f58"] = f"{resp['data']['f58']} ({sec_type})"
@@ -536,7 +602,7 @@ class EastMoneyRequester:
         ]
         resp = await self.stock_request(url, "GET", params=params)
         if isinstance(resp, int):
-            return f"[SayuStock] 请求错误, 错误码: {resp}！"
+            return _format_em_error(resp)
         if resp["data"] is None:
             return ErroText["notStock"]
 

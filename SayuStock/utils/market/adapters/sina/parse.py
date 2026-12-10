@@ -56,6 +56,14 @@ US_INDEX_MINK: dict[str, str] = {
 }
 
 
+# 外盘金属/期货：盘口走 hf_*，当日分时与日/分钟K 走 GlobalFuturesService / GlobalService
+_SINA_GLOBAL_FUTURES: dict[str, str] = {
+    "122.XAU": "XAU",
+    "122.XAG": "XAG",
+    "102.CL00Y": "CL",
+    "109.LCPT": "CAD",
+}
+
 # 东财专有市场里，新浪只有盘口、且符号与 secid 不同名的品种。
 # K 线接口不认这些符号。118 是沪金99；122.XAU 是伦敦金，两只不要混。
 _SINA_QUOTE_ONLY: dict[str, str] = {
@@ -66,10 +74,6 @@ _SINA_QUOTE_ONLY: dict[str, str] = {
     "100.FTSE": "b_UKX",
     "100.FCHI": "b_CAC",
     "100.GDAXI": "b_DAX",
-    "122.XAU": "hf_XAU",
-    "122.XAG": "hf_XAG",
-    "102.CL00Y": "hf_CL",
-    "109.LCPT": "hf_CAD",
     "113.rbm": "nf_RB0",
     "114.mm": "nf_M0",
     "114.jmm": "nf_JM0",
@@ -83,9 +87,14 @@ _SINA_QUOTE_ONLY: dict[str, str] = {
 _SINA_DOMESTIC_NF = frozenset({"nf_RB0", "nf_M0", "nf_JM0", "nf_LH0"})
 
 
+def sina_global_futures_symbol(secid: str) -> str | None:
+    """外盘金属/期货 secid → GlobalFuturesService 代码（XAU/XAG/CL/CAD）。"""
+    return _SINA_GLOBAL_FUTURES.get(secid)
+
+
 def sina_quote_only(secid: str) -> bool:
     """该 secid 在新浪只有盘口，没有分时/K 线。"""
-    return secid in _SINA_QUOTE_ONLY
+    return secid in _SINA_QUOTE_ONLY or (secid.startswith("116.") and secid[4:].isdigit())
 
 
 def sina_domestic_nf(sina_sym: str) -> bool:
@@ -94,13 +103,15 @@ def sina_domestic_nf(sina_sym: str) -> bool:
 
 
 def sina_symbol_from_secid(secid: str) -> str | None:
-    """东财 secid → 新浪盘口符号：1.600519→sh600519，0.920000→bj920000。
+    """东财 secid → 新浪盘口符号：1.600519→sh600519，0.920000→bj920000，116.03900→rt_hk03900。
 
     北交所 secid 与深市同为 ``0.`` 前缀，但新浪行情中心用 ``bj`` 符号
     （``sz920000`` 返回空串）；不区分会把北交所股票误报成「不存在」。
     东财 ``2.`` 是中证指数市场。2026-10-09 检索和盘口都没有 932000，
     拼 ``sh`` 只会拿到空行，所以直接不支持。
     """
+    if secid in _SINA_GLOBAL_FUTURES:
+        return f"hf_{_SINA_GLOBAL_FUTURES[secid]}"
     if secid in _SINA_QUOTE_ONLY:
         return _SINA_QUOTE_ONLY[secid]
     if "." not in secid:
@@ -112,6 +123,8 @@ def sina_symbol_from_secid(secid: str) -> str | None:
         return None
     if prefix == "0":
         return f"bj{code}" if code.startswith(BJ_CODE_PREFIXES) else f"sz{code}"
+    if prefix == "116" and code.isdigit():
+        return f"rt_hk{code}"
     if prefix in ("105", "106", "107", "153"):
         # 美股符号必须小写（gb_QQQ 返回空）
         return f"gb_{code.lower()}"
@@ -340,6 +353,60 @@ def parse_hq_line_cffex(line: str, *, symbol: SymbolRef) -> Quote | MarketError:
         prev_close=prev_close,
         volume=_f(parts, 4),
         as_of=_clock(_s(parts, 36), _s(parts, 37)),
+    )
+
+
+def parse_hq_line_hk_stock(line: str, *, symbol: SymbolRef) -> Quote | MarketError:
+    """港股个股/ETF rt_hk<digits>。实采 rt_hk03900/rt_hk00700 与东财交叉核验。
+
+    1 中文名, 2 开, 3 昨收, 4 高, 5 低, 6 现价, 7 涨跌额, 8 涨跌%,
+    11 成交额(港元), 12 成交量(股), 13 市盈率(亏损股为 0), 17 日期, 18 时间。
+    """
+    parts = line.split(",")
+    if len(parts) < 19:
+        return parse_error("新浪港股盘口字段不足", provider=PROVIDER)
+    price = _f(parts, 6)
+    prev_close = _f(parts, 3)
+    open_px = _f(parts, 2)
+    if price is None or price <= 0:
+        price = prev_close or open_px
+    if price is None or price <= 0:
+        return empty_error("新浪港股盘口无有效报价", provider=PROVIDER)
+    change_amount = _f(parts, 7)
+    change_pct = _f(parts, 8)
+    if change_pct is None and prev_close:
+        change_amount = price - prev_close
+        change_pct = round(change_amount / prev_close * 100, 3)
+    pe = _f(parts, 13)
+    if pe is not None and pe <= 0:
+        pe = None
+    return Quote(
+        symbol=SymbolRef(
+            code=symbol.code,
+            name=_s(parts, 1) or symbol.name,
+            asset_class=symbol.asset_class,
+            exchange=symbol.exchange,
+            provider_symbol=symbol.provider_symbol,
+            sec_type=symbol.sec_type,
+        ),
+        price=price,
+        open=open_px,
+        high=_f(parts, 4),
+        low=_f(parts, 5),
+        prev_close=prev_close,
+        change_pct=change_pct,
+        change_amount=change_amount,
+        volume=_f(parts, 12),
+        amount=_f(parts, 11),
+        turnover_rate=None,
+        pe=pe,
+        pb=None,
+        market_cap=None,
+        float_market_cap=None,
+        industry=None,
+        limit_up=None,
+        limit_down=None,
+        as_of=_clock(_s(parts, 17), _s(parts, 18)),
     )
 
 
@@ -940,6 +1007,178 @@ def parse_minline_rows(
     if not points:
         return empty_error("新浪分时解析后为空", provider=PROVIDER)
     return IntradaySeries(symbol=symbol, points=tuple(points), quote=quote, ndays=1)
+
+
+def _float_obj(raw: object) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return None
+    text = str(raw).strip()
+    if not text or text == "-":
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def parse_global_futures_minline(
+    payload: object,
+    *,
+    symbol: SymbolRef,
+    quote: Quote | None,
+) -> IntradaySeries | MarketError:
+    """新浪外盘 GlobalFuturesService.getGlobalFuturesMinLine → IntradaySeries。
+
+    首行长度 10（[1] 为昨收），其余行长度 6；统一用负索引取价[-5]/量[-4]/均价[-2]/北京时间[-1]。
+    """
+    if not isinstance(payload, Mapping) or "minLine_1d" not in payload:
+        return empty_error("新浪外盘分时为空", provider=PROVIDER)
+    rows = payload["minLine_1d"]
+    if not isinstance(rows, list) or not rows:
+        return empty_error("新浪外盘分时为空", provider=PROVIDER)
+    ref_close: float | None = None
+    first = rows[0]
+    if isinstance(first, (list, tuple)) and len(first) >= 10:
+        cand = _float_obj(first[1])
+        if cand is not None and cand > 0:
+            ref_close = cand
+    points: list[IntradayPoint] = []
+    open_px: float | None = None
+    day_high: float | None = None
+    day_low: float | None = None
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            continue
+        ts = _parse_ts(str(row[-1]))
+        price = _float_obj(row[-5])
+        if ts is None or price is None or price <= 0:
+            continue
+        vol = _float_obj(row[-4]) or 0.0
+        avg = _float_obj(row[-2])
+        avg_price = avg if avg is not None and avg > 0 else price
+        if open_px is None:
+            open_px = price
+        day_high = price if day_high is None else max(day_high, price)
+        day_low = price if day_low is None else min(day_low, price)
+        points.append(
+            IntradayPoint(
+                ts=ts,
+                price=price,
+                open=open_px,
+                high=day_high,
+                low=day_low,
+                volume=vol,
+                amount=0.0,
+                avg_price=avg_price,
+            )
+        )
+    if not points:
+        return empty_error("新浪外盘分时解析后为空", provider=PROVIDER)
+    return IntradaySeries(symbol=symbol, points=tuple(points), quote=quote, ndays=1, ref_close=ref_close)
+
+
+def parse_global_futures_daily(
+    rows: object,
+    *,
+    symbol: SymbolRef,
+    period: KlinePeriod,
+    limit: int,
+    start: date | None = None,
+    end: date | None = None,
+) -> KlineSeries | MarketError:
+    """新浪外盘 GlobalFuturesService.getGlobalFuturesDailyKLine → KlineSeries。"""
+    if not isinstance(rows, list) or not rows:
+        return empty_error("新浪外盘日K为空", provider=PROVIDER)
+    bars: list[Bar] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        ts = _parse_ts(str(row["date"])) if "date" in row else None
+        if ts is None:
+            continue
+        open_px = _float_obj(row["open"]) if "open" in row else None
+        high = _float_obj(row["high"]) if "high" in row else None
+        low = _float_obj(row["low"]) if "low" in row else None
+        close = _float_obj(row["close"]) if "close" in row else None
+        volume = _float_obj(row["volume"]) if "volume" in row else 0.0
+        if open_px is None or high is None or low is None or close is None:
+            continue
+        bars.append(
+            Bar(
+                ts=ts,
+                open=open_px,
+                high=high,
+                low=low,
+                close=close,
+                volume=volume or 0.0,
+                amount=None,
+                amplitude=None,
+                change_pct=None,
+                change_amount=None,
+                turnover_rate=None,
+            )
+        )
+    if not bars:
+        return empty_error("新浪外盘日K解析后为空", provider=PROVIDER)
+    if start is not None:
+        bars = [b for b in bars if b.ts.date() >= start]
+    if end is not None:
+        bars = [b for b in bars if b.ts.date() <= end]
+    if not bars:
+        return empty_error("新浪外盘日K过滤后为空", provider=PROVIDER)
+    return KlineSeries(symbol=symbol, period=period, bars=tuple(bars[-limit:]), adjusted=False)
+
+
+def parse_global_futures_mink(
+    rows: object,
+    *,
+    symbol: SymbolRef,
+    period: KlinePeriod,
+    limit: int,
+    start: date | None = None,
+    end: date | None = None,
+) -> KlineSeries | MarketError:
+    """新浪外盘 GlobalService.getMink（北京时间 d/o/h/l/c/v）→ KlineSeries。"""
+    if not isinstance(rows, list) or not rows:
+        return empty_error("新浪外盘分钟K为空", provider=PROVIDER)
+    bars: list[Bar] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        ts = _parse_ts(str(row["d"])) if "d" in row else None
+        if ts is None:
+            continue
+        open_px = _float_obj(row["o"]) if "o" in row else None
+        high = _float_obj(row["h"]) if "h" in row else None
+        low = _float_obj(row["l"]) if "l" in row else None
+        close = _float_obj(row["c"]) if "c" in row else None
+        volume = _float_obj(row["v"]) if "v" in row else 0.0
+        if open_px is None or high is None or low is None or close is None:
+            continue
+        bars.append(
+            Bar(
+                ts=ts,
+                open=open_px,
+                high=high,
+                low=low,
+                close=close,
+                volume=volume or 0.0,
+                amount=None,
+                amplitude=None,
+                change_pct=None,
+                change_amount=None,
+                turnover_rate=None,
+            )
+        )
+    if not bars:
+        return empty_error("新浪外盘分钟K解析后为空", provider=PROVIDER)
+    if start is not None:
+        bars = [b for b in bars if b.ts.date() >= start]
+    if end is not None:
+        bars = [b for b in bars if b.ts.date() <= end]
+    if not bars:
+        return empty_error("新浪外盘分钟K过滤后为空", provider=PROVIDER)
+    return KlineSeries(symbol=symbol, period=period, bars=tuple(bars[-limit:]), adjusted=False)
 
 
 def parse_node_row(row: Mapping[str, object]) -> BoardRow | None:

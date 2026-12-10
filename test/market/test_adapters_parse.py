@@ -60,6 +60,7 @@ from SayuStock.utils.market.adapters.ths.parse import (
 from SayuStock.utils.market.adapters.sina.parse import (
     industry_menu,
     parse_hq_line,
+    sina_quote_only,
     parse_hq_line_us,
     parse_kline_rows,
     parse_breadth_rows,
@@ -68,9 +69,14 @@ from SayuStock.utils.market.adapters.sina.parse import (
     _limit_threshold_pct,
     parse_money_flow_rank,
     parse_turnover_quotes,
+    parse_hq_line_hk_stock,
     parse_industry_summary,
     parse_us_mink_intraday,
     sina_symbol_from_secid,
+    parse_global_futures_mink,
+    parse_global_futures_daily,
+    sina_global_futures_symbol,
+    parse_global_futures_minline,
 )
 from SayuStock.utils.market.adapters.nasdaq.parse import (
     dedupe_ipo_events,
@@ -84,9 +90,11 @@ from SayuStock.utils.market.adapters.tencent.parse import (
     parse_qt_line_hk,
     parse_qt_line_us,
     tencent_quote_only,
+    is_tencent_hk_stock,
     parse_fdays_payload,
     parse_kline_payload as parse_tencent_kline_payload,
     parse_minute_payload,
+    parse_qt_line_hk_stock,
     tencent_symbol_from_secid,
 )
 from SayuStock.utils.market.adapters.aastocks.parse import (
@@ -370,6 +378,66 @@ def test_sina_parse_symbols_quotes_kline_and_breadth() -> None:
     assert sina_symbol_from_secid("0.000001") == "sz000001"
     assert sina_symbol_from_secid("105.QQQ") == "gb_qqq"
     assert sina_symbol_from_secid("100.NDX") == "gb_ixic"
+    assert sina_symbol_from_secid("116.03900") == "rt_hk03900" and sina_quote_only("116.03900")
+    assert sina_symbol_from_secid("122.XAU") == "hf_XAU" and not sina_quote_only("122.XAU")
+    assert sina_global_futures_symbol("122.XAU") == "XAU"
+
+    hk_hq = (
+        "GREENTOWN CHINA,绿城中国,4.600,4.600,4.945,4.600,4.850,0.250,5.435,4.850,4.860,"
+        "53014022.500,10946000,144.576,0.000,6.500,3.800,2026/12/10,13:52:10,100,0,0,0,0,0"
+    )
+    qhk = parse_hq_line_hk_stock(hk_hq, symbol=_sym("116.03900", "绿城中国", sec_type="港股"))
+    assert not is_market_error(qhk) and qhk.price == 4.85 and qhk.volume == 10946000.0
+    assert qhk.amount == 53014022.5 and qhk.pe == 144.576 and qhk.as_of == datetime(2026, 12, 10, 13, 52, 10)
+
+    gf_minline = parse_global_futures_minline(
+        {
+            "minLine_1d": [
+                [
+                    "2026-12-10",
+                    "3832.580",
+                    "LIFFE",
+                    "",
+                    "07:00",
+                    "3825.010",
+                    "0",
+                    "0",
+                    "3830.393",
+                    "2026-12-10 07:00:00",
+                ],
+                ["07:01", "3827.950", "0", "0", "3828.284", "2026-12-10 07:01:00"],
+            ]
+        },
+        symbol=_sym("122.XAU", "伦敦金", sec_type="现货"),
+        quote=None,
+    )
+    assert isinstance(gf_minline, IntradaySeries) and gf_minline.ref_close == 3832.58
+    assert len(gf_minline.points) == 2 and gf_minline.points[-1].ts == datetime(2026, 12, 10, 7, 1)
+    assert gf_minline.points[-1].avg_price == pytest.approx(3828.284)
+
+    gf_daily = parse_global_futures_daily(
+        [
+            {
+                "date": "2026-12-10",
+                "open": "3834.670",
+                "high": "3842.700",
+                "low": "3754.280",
+                "close": "3786.770",
+                "volume": "0",
+            }
+        ],
+        symbol=_sym("122.XAU", "伦敦金", sec_type="现货"),
+        period=KlinePeriod.D1,
+        limit=10,
+    )
+    assert not is_market_error(gf_daily) and gf_daily.bars[0].close == 3786.77
+    gf_mink = parse_global_futures_mink(
+        [{"d": "2026-12-10 13:55:00", "o": "3778.250", "h": "3780.860", "l": "3778.250", "c": "3780.860", "v": "0"}],
+        symbol=_sym("122.XAU", "伦敦金", sec_type="现货"),
+        period=KlinePeriod.M5,
+        limit=10,
+    )
+    assert not is_market_error(gf_mink) and gf_mink.bars[0].ts == datetime(2026, 12, 10, 13, 55)
 
     hq = (
         "贵州茅台,1262.990,1266.980,1257.120,1265.880,1256.100,1257.120,1257.130,"
@@ -643,6 +711,8 @@ def test_tencent_parse_qt_kline_and_ndays() -> None:
     """腾讯符号映射、qt A股/美股/全天候解析、K 线及分钟拼五日分时。"""
     assert tencent_symbol_from_secid("0.920000") == "bj920000"
     assert tencent_symbol_from_secid("100.NDX") == "usIXIC"
+    assert tencent_symbol_from_secid("116.03900") == "hk03900"
+    assert is_tencent_hk_stock("hk03900") and not is_tencent_hk_stock("hkHSI")
     assert tencent_symbol_from_secid("2.932000") is None and tencent_quote_only("122.XAU")
     assert {m.group("sym") for m in _QT_RE.finditer('v_hf_XAU="4190";v_sh600519="1~a";')} == {"hf_XAU", "sh600519"}
 
@@ -868,6 +938,93 @@ def test_tencent_parse_qt_kline_and_ndays() -> None:
 
     qt688 = parse_qt_line(qt_cn.replace("600519", "688001"), symbol=_sym("1.688001", "华兴源创"))
     assert not is_market_error(qt688) and qt688.volume == 24891.0
+
+    # 港股个股（116.*）：量=股、额=港元、换手=[59]、PE=[57]、PB=[58]、五日分时延至 16:00
+    qt_hk = "~".join(
+        ["100", "绿城中国", "03900", "4.910", "4.600", "4.600"]
+        + ["0"] * 24
+        + [
+            "2026/12/10 13:36:41",
+            "0.310",
+            "6.74",
+            "4.945",
+            "4.600",
+            "4.910/10540500/51037577.500",
+            "10540500.0",
+            "51037577.500",
+            "0",
+            "-189.33",
+            "",
+            "",
+            "",
+            "",
+            "124.51",
+            "124.51",
+        ]
+        + [""] * 11
+        + ["-189.33", "0.31", "0.42"]
+    )
+    qhk_tx = parse_qt_line_hk_stock(qt_hk, symbol=_sym("116.03900", "绿城中国", sec_type="港股"))
+    assert not is_market_error(qhk_tx) and qhk_tx.volume == 10540500.0 and qhk_tx.amount == 51037577.5
+    assert qhk_tx.turnover_rate == 0.42 and qhk_tx.pe == -189.33 and qhk_tx.pb == 0.31
+    assert qhk_tx.as_of == datetime(2026, 12, 10, 13, 36, 41)
+
+    hk_min = parse_minute_payload(
+        {"code": 0, "data": {"hk03900": {"data": {"data": ["0930 4.600 500 2300.000"]}}}},
+        symbol=_sym("116.03900", "绿城中国", sec_type="港股"),
+        tencent_symbol="hk03900",
+        quote=None,
+        trade_date="2026-12-10",
+    )
+    assert isinstance(hk_min, IntradaySeries) and hk_min.points[0].volume == pytest.approx(500.0)
+    assert hk_min.points[0].avg_price == pytest.approx(4.60, abs=0.01)
+
+    hk_fdays = parse_fdays_payload(
+        {
+            "code": 0,
+            "data": {
+                "hk03900": {
+                    "data": [
+                        {
+                            "date": "20261210",
+                            "prec": "4.600",
+                            "data": ["0930 4.600 500 2300.0", "1600 4.910 1000 4800.0"],
+                        },
+                        {
+                            "date": "20261209",
+                            "prec": "4.550",
+                            "data": ["0930 4.560 300 1368.0", "1600 4.600 800 3660.0"],
+                        },
+                    ]
+                }
+            },
+        },
+        symbol=_sym("116.03900", "绿城中国", sec_type="港股"),
+        tencent_symbol="hk03900",
+        quote=None,
+    )
+    assert isinstance(hk_fdays, IntradaySeries) and hk_fdays.points[-1].ts == datetime(2026, 12, 10, 16, 0)
+    assert hk_fdays.points[-1].volume == pytest.approx(500.0)
+
+    hk_kl = parse_tencent_kline_payload(
+        {
+            "code": 0,
+            "data": {
+                "hk03900": {
+                    "qfqday": [
+                        ["2026-11-27", "4.510", "4.790", "4.845", "4.510", "4643169.000", {}, "0.180", "2207.551"]
+                    ]
+                }
+            },
+        },
+        symbol=_sym("116.03900", "绿城中国", sec_type="港股"),
+        tencent_symbol="hk03900",
+        period=KlinePeriod.D1,
+        unit="day",
+        adjusted=True,
+    )
+    assert not is_market_error(hk_kl) and hk_kl.bars[0].volume == pytest.approx(4643169.0)
+    assert hk_kl.bars[0].turnover_rate == pytest.approx(0.18) and hk_kl.bars[0].amount == pytest.approx(22075510.0)
 
 
 def test_ths_parse_snapshot_bars_and_errors() -> None:

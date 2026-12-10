@@ -340,6 +340,7 @@ class ConfigurableEquityMarket:
                 provider="registry",
             )
         real_errors: list[MarketError] = []
+        skipped_unsupported: list[str] = []
         first_error: MarketError | None = None
         for i, (pid, port) in enumerate(chain):
             budget = _source_budget(len(chain) - i)
@@ -357,6 +358,7 @@ class ConfigurableEquityMarket:
                 return result
             if result.code == "unsupported":
                 # 该源没有此接口，属预期，静默跳过
+                skipped_unsupported.append(pid)
                 logger.debug(f"[SayuStock][行情API] {iface} 在 {PROVIDER_LABELS.get(pid, pid)} 不支持，跳过")
                 continue
             real_errors.append(result)
@@ -372,7 +374,10 @@ class ConfigurableEquityMarket:
             for err in real_errors:
                 label = PROVIDER_LABELS[err.provider] if err.provider in PROVIDER_LABELS else err.provider
                 parts.append(f"{label}: {err.message}")
-            return MarketError(code=head.code, message="；".join(parts), provider=head.provider)
+            msg = "；".join(parts)
+            if len(real_errors) == 1 and skipped_unsupported:
+                msg = f"{msg}（其余备用源暂不支持该标的/接口）"
+            return MarketError(code=head.code, message=msg, provider=head.provider)
         if first_error is not None:
             return first_error
         # 预算在动手之前就耗尽：必须回一个 MarketError，不能让 None 漏给调用方

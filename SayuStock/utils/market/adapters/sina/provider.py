@@ -31,10 +31,15 @@ from .parse import (
     parse_us_daily_rows,
     parse_money_flow_rank,
     parse_turnover_quotes,
+    parse_hq_line_hk_stock,
     parse_industry_summary,
     parse_us_mink_intraday,
     sina_symbol_from_secid,
     parse_hq_line_commodity,
+    parse_global_futures_mink,
+    parse_global_futures_daily,
+    sina_global_futures_symbol,
+    parse_global_futures_minline,
     sina_us_mink_symbol_from_secid,
 )
 from .._base import PartialMarketData, resolve_em_symbol, run_quote_batches, resolve_em_symbol_safe
@@ -51,6 +56,9 @@ from .client import (
     fetch_turnover_lines,
     fetch_money_flow_rank,
     fetch_industry_summary,
+    fetch_global_futures_mink,
+    fetch_global_futures_daily,
+    fetch_global_futures_minline,
 )
 from ...enums import RankBy, BoardKind, AssetClass, KlinePeriod, resolve_rank_by
 from ...errors import MarketError, not_found, empty_error, parse_error, unsupported, network_error
@@ -113,6 +121,8 @@ def _parse_us_or_cn(line: str, *, sina_sym: str, symbol: SymbolRef) -> Quote | M
         return parse_hq_line_commodity(line, symbol=symbol)
     if sina_sym.startswith("nf_"):
         return parse_hq_line_cffex(line, symbol=symbol)
+    if sina_sym.startswith("rt_hk") and sina_sym[5:].isdigit():
+        return parse_hq_line_hk_stock(line, symbol=symbol)
     if sina_sym.startswith(("hk", "rt_hk")):
         return parse_hq_line_hk(line, symbol=symbol)
     if sina_sym.startswith("b_"):
@@ -207,6 +217,17 @@ class SinaMarketData(PartialMarketData):
             return unsupported("新浪该品种仅有盘口", provider=PROVIDER)
         sina_sym = sina_symbol_from_secid(symbol.provider_symbol)
         assert sina_sym is not None
+        gf_sym = sina_global_futures_symbol(symbol.provider_symbol)
+        if gf_sym is not None:
+            payload = await fetch_global_futures_minline(gf_sym)
+            if isinstance(payload, str):
+                return network_error(payload, provider=PROVIDER)
+            quote = await self.quote(query)
+            return parse_global_futures_minline(
+                payload,
+                symbol=symbol,
+                quote=None if isinstance(quote, MarketError) else quote,
+            )
         us_mink = sina_us_mink_symbol_from_secid(symbol.provider_symbol)
         if us_mink is not None:
             # 美股分时：getMinK type=1（美东时间，逐 bar 量额，停更标的由
@@ -257,6 +278,20 @@ class SinaMarketData(PartialMarketData):
         if start is not None:
             end_d = end or date.today()
             datalen = max(datalen, (end_d - start).days)
+        gf_sym = sina_global_futures_symbol(symbol.provider_symbol)
+        if gf_sym is not None:
+            minute_type = _US_MINUTE_TYPE.get(period)
+            if minute_type is not None:
+                rows = await fetch_global_futures_mink(gf_sym, minute_type)
+                if isinstance(rows, str):
+                    return network_error(rows, provider=PROVIDER)
+                return parse_global_futures_mink(
+                    rows, symbol=symbol, period=period, limit=datalen, start=start, end=end
+                )
+            rows = await fetch_global_futures_daily(gf_sym)
+            if isinstance(rows, str):
+                return network_error(rows, provider=PROVIDER)
+            return parse_global_futures_daily(rows, symbol=symbol, period=period, limit=datalen, start=start, end=end)
         us_mink = sina_us_mink_symbol_from_secid(symbol.provider_symbol)
         if us_mink is not None:
             # 美股（股票+指数）：分钟K getMinK type=5/15/30/60，日K getDailyK

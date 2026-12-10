@@ -462,6 +462,13 @@ def test_provider_routing_fallback_and_short_circuit(monkeypatch: pytest.MonkeyP
         all_fail = await m_default.quote("600519")
         assert is_market_error(all_fail) and all_fail.provider == "eastmoney"
 
+        # 其余源均 unsupported 时，单源错误附带清晰说明
+        for s in stubs.values():
+            s.fail_ifaces = {}
+        stubs["eastmoney"].fail_ifaces = {"northbound": "network"}
+        nb_fail = await m_default.northbound()
+        assert is_market_error(nb_fail) and "其余备用源暂不支持" in nb_fail.message
+
         for s in stubs.values():
             s.fail_ifaces = {}
         m_ipo = _market({"market_api_chain_ipo": ["纳斯达克"]})
@@ -680,10 +687,21 @@ def test_eastmoney_domain_fallback_and_headers(monkeypatch: pytest.MonkeyPatch) 
     assert isinstance(resp, dict) and resp["data"]["hit"] == "push2delay.eastmoney.com"
     assert requester.preferred_push_domain == "push2delay"
     assert seen_headers["Cookie"] == "test_session=ok" and seen_headers["User-Agent"] == "test-UA"
+    assert seen_headers["Referer"] == "https://quote.eastmoney.com/"
+    assert "upgrade-insecure-requests" not in seen_headers and "sec-fetch-user" not in seen_headers
 
     attempts.clear()
     timeout_hosts.add("push2delay.eastmoney.com")
     assert asyncio.run(requester.stock_request("https://push2.eastmoney.com/api/qt/stock/get")) == -400016
+
+    # 连续三次双域失败后触发短冷却，第 4 次不再发网络请求，让源链快速顺延
+    cd_req = em.EastMoneyRequester()
+    attempts.clear()
+    for _ in range(3):
+        assert asyncio.run(cd_req.stock_request("https://push2.eastmoney.com/api/qt/stock/get")) == -400016
+    before_cd = len(attempts)
+    assert asyncio.run(cd_req.stock_request("https://push2.eastmoney.com/api/qt/stock/get")) == -400016
+    assert len(attempts) == before_cd
 
     # 美股个股/ETF 盘口走 push2highdec + dect=1，失败时保留 push2 → push2delay 完整容灾链
     us_url, us_params = em.EastMoneyRequester._stock_quote_request("105.NVDA")
@@ -817,10 +835,36 @@ def test_eastmoney_domain_fallback_and_headers(monkeypatch: pytest.MonkeyPatch) 
         patch.object(tencent_provider, "fetch_mkline", _forbid_mkline),
         patch.object(TencentMarketData, "quote", _fake_tx_quote),
     ):
+        em_q = asyncio.run(em_provider.EastMoneyMarketData().quote("517900"))
         em_res = asyncio.run(em_provider.EastMoneyMarketData().intraday("517900", ndays=5))
         tx_res = asyncio.run(TencentMarketData().intraday("517900", ndays=5))
-    assert isinstance(em_res, IntradaySeries) and em_calls == ["quote_only:1.517900", "trends:1.517900:5"]
+    assert isinstance(em_q, Quote) and em_calls == ["quote_only:1.517900", "quote_only:1.517900", "trends:1.517900:5"]
+    assert isinstance(em_res, IntradaySeries)
     assert isinstance(tx_res, IntradaySeries) and tx_calls == ["fdays:sh517900"] and tx_res.ref_close == 1.661
+
+    # 港股个股（116.*）：腾讯日K走 hkfqkline（而非触发 WAF 501 的 fqkline），分钟K前置返回 unsupported
+    hk_kline_calls: list[str] = []
+
+    async def _fake_hk_sym(_q: str) -> SymbolRef:
+        return _make_sym("116.03900", name="绿城中国")
+
+    async def _fake_hk_fqkline(sym: str, unit: str, datalen: int) -> dict[str, object]:
+        hk_kline_calls.append(f"hkfq:{sym}:{unit}:{datalen}")
+        return {"code": 0, "data": {sym: {"qfqday": [["2026-12-10", "4.60", "4.85", "4.94", "4.60", "10000"]]}}}
+
+    async def _forbid_cn_fqkline(*_a: object, **_k: object) -> object:
+        raise AssertionError("港股日K不应调用常规 fqkline")
+
+    with (
+        patch.object(tencent_provider, "resolve_em_symbol", _fake_hk_sym),
+        patch.object(tencent_provider, "fetch_hk_fqkline", _fake_hk_fqkline),
+        patch.object(tencent_provider, "fetch_fqkline", _forbid_cn_fqkline),
+        patch.object(tencent_provider, "fetch_mkline", _forbid_mkline),
+    ):
+        hk_d1 = asyncio.run(TencentMarketData().kline("03900", KlinePeriod.D1))
+        hk_m5 = asyncio.run(TencentMarketData().kline("03900", KlinePeriod.M5))
+    assert not is_market_error(hk_d1) and hk_kline_calls == ["hkfq:hk03900:day:500"]
+    assert is_market_error(hk_m5) and hk_m5.code == "unsupported"
 
     # get_market_list(is_loop=True) 须按 data.total 精确翻页，且中途失败不得返回残缺 dict 供缓存
     page_calls: list[str] = []

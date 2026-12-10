@@ -212,16 +212,23 @@ feature 模块不应再直接 `stock_request` 然后读 `f*`。
   这两只只有盘口：`intraday` / `kline` 在拉数前返回 `unsupported`。列序以
   2026-10-09 与东财对齐的采样为准（黄金 14 列、国债期货 50 列；期货成交额单位不明，
   `amount` 留空）。商品连续的 `nf_` 名称在首列，不要走国债期货解析。
-  全天候东财 secid 另有一套新浪符号（同日实采，只锁盘口）：`100.HSI`→`rt_hkHSI`，
+  全天候东财 secid 另有一套新浪符号（同日实采）：`100.HSI`→`rt_hkHSI`（仅盘口），
+  `116.*` 港股个股→`rt_hk<digits>`（仅盘口，量=股、额=港元），
   `100.N225`→`b_NKY`，`100.FTSE`/`FCHI`/`GDAXI`→`b_UKX`/`b_CAC`/`b_DAX`，
   `122.XAU`/`XAG`→`hf_XAU`/`hf_XAG`（伦敦金/银，不是 `118.AU9999`，也不是 `hf_GC`），
-  `102.CL00Y`→`hf_CL`，`109.LCPT`→`hf_CAD`（伦铜），螺纹/豆粕/焦煤/生猪主连→
+  `102.CL00Y`→`hf_CL`，`109.LCPT`→`hf_CAD`（伦铜）——这 4 只外盘金属/期货还支持当日分时
+  （`GlobalFuturesService.getGlobalFuturesMinLine`）、日K（`getGlobalFuturesDailyKLine`）与
+  分钟K（`GlobalService.getMink`，北京时间），螺纹/豆粕/焦煤/生猪主连→
   `nf_RB0`/`nf_M0`/`nf_JM0`/`nf_LH0`，`133.USDCNH`/`119.USDCHF`/`119.USDJPY`→
   `fx_s*`，`100.UDI`→`DINIW`。`100.KOSPI200`、`100.SXXP`、`171.*` 国债收益率没有
   新鲜盘口，映射是 None。不要用无时间戳的 `int_*` 或停在 2025-09-26 的 `b_SXXP`。
 - `tencent/client.py` + `parse.py` + `provider.py`：备用权益源。`qt.gtimg.cn` 盘口（GBK，含
-  PE/PB/市值/涨跌停）、`fqkline` **前复权**日/周/月K、`mkline` 分钟K、`minute/query` 当日分时
-  （累计量额差分）。K 行列序为**开、收、高、低**（与直觉相反）。无板块/排行（unsupported 回落）。
+  PE/PB/市值/涨跌停）、`fqkline` **前复权**日/周/月K、`mkline` 分钟K、`minute/query` 当日分时、
+  `day/query` 五日分时（累计量额差分）。K 行列序为**开、收、高、低**（与直觉相反）。无板块/排行（unsupported 回落）。
+  **港股个股**（secid `116.<digits>` → `hk<digits>`，区别于仅盘口的港指 `100.HSI`→`hkHSI`）：
+  盘口（量=股、额=港元、换手=[59]、PE=[57]、PB=[58]、无涨跌停）+ 当日分时（`minute/query`，量=股）+
+  五日分时（`day/query`，交易时段截断延至 `16:00`）+ 日/周/月前复权K（专用端点 `hkfqkline/get`，
+  常规 `fqkline/get` 返回 WAF 501）；港股分钟K前置返回 `unsupported`。
   **美股**（secid 105/106/107/153 → `us` 符号；100.SPX/DJIA/NDX → `usINX`/`usDJI`/`usIXIC`，
   代码与东财不同名）：**仅盘口**（量=股、额=美元、PB 在 43 列、时间为美东、无涨跌停）；
   美股 K线（fqkline/usfqkline 只回首末两根）、分钟K（mkline param error）与分时
