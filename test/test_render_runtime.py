@@ -1210,3 +1210,66 @@ def test_papertrade_trade_marks_page_render(require_render_runtime: None) -> Non
     assert "legend-dot band" in html and "trade-note" in html and "trade-caption" in html
     png = asyncio.run(render_html(html, width=TRADES_WIDTH, label="模拟盘买卖点"))
     _save_evidence("extras", "paper-trades", png, min_w=round(TRADES_WIDTH * 1.5), min_h=600)
+
+
+def test_papertrade_summary_page_render(require_render_runtime: None) -> None:
+    """模拟盘汇总页：真渲染出图，净值曲线 + 月度盈亏 + 按票表齐全。"""
+    from SayuStock.utils.papertrade_summary_html import (
+        PAGE_W as SUMMARY_WIDTH,
+        MonthBar,
+        SummaryRow,
+        EquityPoint,
+        build_equity_svg,
+        build_monthly_bars_svg,
+        build_papertrade_summary_html,
+    )
+
+    days = [date(2026, 7, 1) + timedelta(days=i) for i in range(90)]
+
+    def wave(i: int) -> float:
+        base = sin(i / 9) * 3 + i / 30
+        return base - 4.5 + (i - 61) / 6 if i >= 40 else base
+
+    equity_pct = [wave(i) for i in range(90)]
+    equity = [EquityPoint(day.strftime("%m-%d"), pct) for day, pct in zip(days, equity_pct, strict=True)]
+    bench = [EquityPoint(day.strftime("%m-%d"), sin(i / 12) * 2) for i, day in enumerate(days)]
+    dd = (equity_pct.index(max(equity_pct[:45])), 55)
+    equity_svg = build_equity_svg(equity, bench, dd=dd, dd_label="最大回撤 -7.20%")
+    assert equity_svg.startswith("<svg") and "盘" not in equity_svg
+
+    monthly_svg = build_monthly_bars_svg(
+        [MonthBar("26-07", 12500.0), MonthBar("26-08", -8300.0), MonthBar("26-09", 21000.0), MonthBar("26-10", -4200.0)]
+    )
+    assert monthly_svg.startswith("<svg") and "2.1万" in monthly_svg
+
+    html = build_papertrade_summary_html(
+        eyebrow="模拟盘汇总",
+        title="示例盘 · 战绩总览",
+        subtitle="策略 multi_factor · 成交区间 2026-07-01 → 12-10 · 净值快照 90 天",
+        badge="21 只票",
+        badge_tone="info",
+        metrics=(
+            Metric("成交笔数", "89", note="买 35 · 卖 54 · 21 只票"),
+            Metric("已实现盈亏", "+37,190", "up", note="手续费 1,377"),
+            Metric("胜率", "62%", "up", note="按持仓区间 13/21 · 按卖出笔 30/54"),
+            Metric("盈亏比", "1.85", "up", note="盈利段总额 ÷ 亏损段总额"),
+            Metric("平均持有", "9 天", note="21 段已清仓 · 3 段持仓中"),
+            Metric("累计收益率", "+4.23%", "up", note="最大回撤 -7.20%（09-02→10-21）"),
+        ),
+        equity_svg=equity_svg,
+        equity_caption="盘净值与沪深 300 均按各自首日归一为 0% · 绿色竖带为净值最大回撤区间（峰值 09-02 → 谷值 10-21）",
+        monthly_svg=monthly_svg,
+        stock_rows=[
+            SummaryRow("示例股份", "600001", "3", "2胜1负", "86,400", "+12,300", "up", "+14.24%", "up"),
+            SummaryRow("示例电子", "600002", "1", "0胜1负", "42,100", "-3,210", "down", "-7.62%", "down"),
+        ],
+        stocks_title="按票汇总（按盈亏降序）",
+        note="带 * 的盈亏缺最新现价，只统计已实现部分。",
+        failures=[Failure("沪深300(1.000300)", "东方财富网络异常")],
+        warn_title="⚠ 基准数据获取失败",
+        footer="数据来源：东方财富 | SayuStock 模拟盘汇总",
+    )
+    assert "summary-chart-panel" in html and "summary-stock" in html and "净值曲线" in html
+    assert "最大回撤" in html and "按票汇总" in html and "月度已实现盈亏" in html
+    png = asyncio.run(render_html(html, width=SUMMARY_WIDTH, label="模拟盘汇总"))
+    _save_evidence("extras", "paper-summary", png, min_w=round(SUMMARY_WIDTH * 1.5), min_h=600)

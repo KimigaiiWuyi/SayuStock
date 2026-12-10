@@ -24,7 +24,15 @@ from ..utils.index_quotes import quote_index_items
 from ..utils.market.enums import KlinePeriod
 from ..utils.market.display import source_footer, market_error_text
 from ..utils.trade_kline_svg import TradePoint, build_trade_kline_svg
-from ..utils.papertrade_periods import HoldingPeriod, holding_periods
+from ..utils.papertrade_periods import (
+    StockSummary,
+    HoldingPeriod,
+    max_drawdown,
+    segment_stats,
+    holding_periods,
+    stock_summaries,
+    monthly_realized,
+)
 from ..utils.paper_holdings_html import (
     SPARK_H,
     SPARK_W,
@@ -41,6 +49,14 @@ from ..utils.papertrade_trades_html import (
     TradeRow,
     PeriodRow,
     build_papertrade_trades_html,
+)
+from ..utils.papertrade_summary_html import (
+    MonthBar,
+    SummaryRow,
+    EquityPoint,
+    build_equity_svg,
+    build_monthly_bars_svg,
+    build_papertrade_summary_html,
 )
 from ..utils.database.papertrade_models import (
     SayuPaperTrade,
@@ -728,3 +744,220 @@ async def draw_papertrade_trades(account_id: int, *, stock_code: str | None = No
         else "数据来源：未标注 | SayuStock 模拟盘买卖点",
     )
     return await _render_page(html, width=PAGE_W, label="模拟盘买卖点")
+
+
+# ============================================================
+# 汇总页：全部成交 + 净值快照的交易口径总览
+# ============================================================
+
+
+def _summary_row(item: StockSummary) -> SummaryRow:
+    closed = item.closed_count
+    wins = item.closed_wins
+    win_loss = f"{wins}胜{closed - wins}负" if closed else "—"
+    cost = f"{item.cost:,.0f}" if item.cost > 0 else "—"
+    pnl = _money(item.pnl) + ("*" if item.has_unpriced else "")
+    ret = item.return_pct
+    return SummaryRow(
+        name=item.name,
+        code=item.code,
+        segments=f"{len(item.segments)}",
+        win_loss=win_loss,
+        cost=cost,
+        pnl=pnl,
+        pnl_tone=direction(item.pnl),
+        ret=f"{ret:+.2f}%" if ret is not None else "—",
+        ret_tone=direction(ret),
+    )
+
+
+async def _bench_points(days: Sequence[date]) -> tuple[list[EquityPoint], Failure | None, str | None]:
+    """沪深 300 按快照日对齐（前值填充），与净值同归一口径；失败返回 Failure。"""
+    if not days:
+        return [], None, None
+    series = await get_market().kline("沪深300", KlinePeriod.D1, start=days[0], end=date.today())
+    if is_market_error(series):
+        return [], Failure(label="沪深300(1.000300)", reason=market_error_text(series)), None
+    closes = {bar.ts.date(): bar.close for bar in series.bars if bar.close > 0}
+    if not closes:
+        return [], Failure(label="沪深300(1.000300)", reason="日 K 为空"), series.provider
+    ordered = sorted(closes)
+    out: list[EquityPoint] = []
+    base = 0.0
+    last_close = 0.0
+    for day in days:
+        while ordered and ordered[0] <= day:
+            last_close = closes[ordered.pop(0)]
+        if not last_close:
+            out.append(EquityPoint(day.strftime("%m-%d"), None))
+            continue
+        if not base:
+            base = last_close
+        out.append(EquityPoint(day.strftime("%m-%d"), (last_close / base - 1.0) * 100.0))
+    return out, None, series.provider
+
+
+def _summary_ai_text(
+    account: SayuPaperAccount,
+    stats_lines: Sequence[str],
+    rows: Sequence[SummaryRow],
+    snapshots: Sequence[SayuPaperSnapshot],
+    bench_failed: bool,
+) -> str:
+    lines = [
+        f"【模拟盘汇总】{account.name}（{account.strategy_id}）",
+        *stats_lines,
+    ]
+    if snapshots:
+        first, last = snapshots[0], snapshots[-1]
+        lines.append(f"净值快照 {len(snapshots)} 天：{first.trade_date:%m-%d} → {last.trade_date:%m-%d}")
+    if bench_failed:
+        lines.append("⚠ 沪深 300 基准获取失败，净值曲线只有盘净值")
+    if rows:
+        lines.append("按票盈亏（降序，* 为缺现价只计已实现）：")
+        lines.extend(f"  {row.name}({row.code}) {row.win_loss} 盈亏 {row.pnl} 收益率 {row.ret}" for row in rows[:8])
+    return "\n".join(lines)
+
+
+async def draw_papertrade_summary(account_id: int) -> bytes | str:
+    """整盘交易汇总图：指标卡 + 净值曲线（叠沪深 300）+ 月度盈亏 + 按票汇总。"""
+    acc = await db.PaperAccountRepo.get_by_id(account_id)
+    if not acc:
+        from . import account_scope as _scope
+
+        return _scope.not_opened_message()
+
+    trades = await db.PaperTradeRepo.list_ascending(account_id)
+    if not trades:
+        return f"ℹ️ 模拟盘「{acc.name}」暂无成交记录，汇总图需要至少一笔成交"
+    positions = await db.PaperPositionRepo.list_by_account(account_id)
+    snapshots = await db.PaperSnapshotRepo.list_range(account_id)
+
+    marks = {
+        position.stock_code: (
+            float(position.last_quote_price) if position.last_quote_price else 0.0,
+            float(position.avg_cost),
+        )
+        for position in positions
+    }
+    summaries = stock_summaries(trades, marks=marks)
+    summaries.sort(key=lambda item: item.pnl, reverse=True)
+    periods = [segment for item in summaries for segment in item.segments]
+    stats = segment_stats(periods)
+
+    sells = [trade for trade in trades if trade.side == "sell"]
+    sell_wins = sum(1 for trade in sells if float(trade.realized_pnl) > 0)
+    realized = sum(float(trade.realized_pnl) for trade in sells)
+    fees = sum(float(trade.fee) for trade in trades)
+    buys = len(trades) - len(sells)
+
+    equities = [float(snap.total_equity) for snap in snapshots]
+    drawdown = max_drawdown(equities)
+    dd_pair: tuple[int, int] | None = None
+    dd_label = ""
+    dd_note = "—"
+    if drawdown is not None and snapshots:
+        dd_pair = (drawdown.peak_index, drawdown.trough_index)
+        dd_label = f"最大回撤 {drawdown.depth_pct:.2f}%"
+        peak_day = snapshots[drawdown.peak_index].trade_date
+        trough_day = snapshots[drawdown.trough_index].trade_date
+        dd_note = f"最大回撤 {drawdown.depth_pct:.2f}%（{peak_day:%m-%d}→{trough_day:%m-%d}）"
+
+    latest_pct: float | None = float(snapshots[-1].total_pnl_pct) if snapshots else None
+    sell_note = f"按卖出笔 {sell_wins}/{len(sells)}" if sells else "无卖出"
+    if stats.profit_factor is None:
+        factor_tone: Tone = "neutral"
+    elif stats.profit_factor >= 1:
+        factor_tone = "up"
+    else:
+        factor_tone = "down"
+    metrics = (
+        Metric("成交笔数", f"{len(trades)}", note=f"买 {buys} · 卖 {len(sells)} · {len(summaries)} 只票"),
+        Metric("已实现盈亏", _money(realized), direction(realized), note=f"手续费 {fees:,.0f}"),
+        Metric(
+            "胜率",
+            f"{stats.win_rate_pct:.0f}%" if stats.win_rate_pct is not None else "—",
+            direction(stats.win_rate_pct) if stats.win_rate_pct is not None else "neutral",
+            note=f"按持仓区间 {stats.wins}/{stats.closed} · {sell_note}",
+        ),
+        Metric(
+            "盈亏比",
+            f"{stats.profit_factor:.2f}" if stats.profit_factor is not None else "—",
+            factor_tone,
+            note="盈利段总额 ÷ 亏损段总额",
+        ),
+        Metric(
+            "平均持有",
+            f"{stats.avg_days:.0f} 天" if stats.avg_days is not None else "—",
+            note=f"{stats.closed} 段已清仓 · {stats.open_count} 段持仓中",
+        ),
+        Metric(
+            "累计收益率",
+            f"{latest_pct:+.2f}%" if latest_pct is not None else "—",
+            direction(latest_pct),
+            note=dd_note,
+        ),
+    )
+
+    failures: list[Failure] = []
+    equity_svg = ""
+    equity_caption = "净值快照每交易日收盘后写入；无快照时此图为空"
+    bench_provider: str | None = None
+    if snapshots:
+        base = float(snapshots[0].total_equity)
+        days = [snap.trade_date for snap in snapshots]
+        equity = [
+            EquityPoint(day.strftime("%m-%d"), (float(snap.total_equity) / base - 1.0) * 100.0 if base else None)
+            for snap, day in zip(snapshots, days, strict=True)
+        ]
+        bench, failure, bench_provider = await _bench_points(days)
+        if failure is not None:
+            failures.append(failure)
+        peak = snapshots[dd_pair[0]].trade_date if dd_pair else None
+        trough = snapshots[dd_pair[1]].trade_date if dd_pair else None
+        equity_caption = "盘净值与沪深 300 均按各自首日归一为 0% · 绿色竖带为净值最大回撤区间" + (
+            f"（峰值 {peak:%m-%d} → 谷值 {trough:%m-%d}）" if peak and trough else ""
+        )
+        equity_svg = build_equity_svg(equity, bench, dd=dd_pair, dd_label=dd_label)
+
+    monthly = monthly_realized(trades)
+    bars = [MonthBar(key[2:], value) for key, value in monthly]
+    monthly_svg = build_monthly_bars_svg(bars)
+
+    rows = [_summary_row(item) for item in summaries]
+    shown, rest = rows[:15], rows[15:]
+    note = ""
+    if rest:
+        note = f"其余 {len(rest)} 只盈亏较小的票未列出。带 * 的盈亏缺最新现价，只统计已实现部分。"
+    elif any(item.has_unpriced for item in summaries):
+        note = "带 * 的盈亏缺最新现价，只统计已实现部分。"
+
+    stat_lines = [
+        f"成交 {len(trades)} 笔（买 {buys} 卖 {len(sells)}） {len(summaries)} 只票"
+        f" 已实现 {realized:+,.0f} 费 {fees:,.0f}",
+        f"胜率（按段）{metrics[2].value} {metrics[2].note}；盈亏比 {metrics[3].value}；"
+        f"平均持有 {metrics[4].value}；累计收益率 {metrics[5].value} {dd_note}",
+    ]
+    _ai_return_page(_summary_ai_text(acc, stat_lines, rows, snapshots, bool(failures)), "模拟盘汇总")
+
+    span = f"{trades[0].executed_at:%Y-%m-%d} → {trades[-1].executed_at:%m-%d}"
+    html = build_papertrade_summary_html(
+        eyebrow="模拟盘汇总",
+        title=f"{acc.name} · 战绩总览",
+        subtitle=f"策略 {acc.strategy_id} · 成交区间 {span} · 净值快照 {len(snapshots)} 天",
+        badge=f"{len(summaries)} 只票",
+        badge_tone="info",
+        metrics=metrics,
+        equity_svg=equity_svg,
+        equity_caption=equity_caption,
+        monthly_svg=monthly_svg,
+        stock_rows=shown,
+        stocks_title="按票汇总（按盈亏降序）",
+        note=note,
+        failures=failures,
+        warn_title="⚠ 基准数据获取失败" if failures else "",
+        footer=source_footer(bench_provider, note="模拟盘汇总")
+        if bench_provider
+        else "数据来源：内部账本 | SayuStock 模拟盘汇总",
+    )
+    return await _render_page(html, width=PAGE_W, label="模拟盘汇总")

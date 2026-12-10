@@ -400,6 +400,8 @@ def test_holding_periods_replay() -> None:
         fee: float
         realized_pnl: float
         executed_at: datetime
+        stock_code: str = "000000"
+        stock_name: str = "测试股份"
 
     def fill(side: str, price: float, qty: int, day: int, realized: float = 0.0, fee: float = 5.0) -> _Fill:
         return _Fill(side, price, qty, price * qty, fee, realized, datetime(2026, 1, day, 10, 0))
@@ -430,3 +432,63 @@ def test_holding_periods_replay() -> None:
     no_mark = holding_periods(fills, mark_price=None, open_avg_cost=10.005)
     assert len(no_mark) == 2
     assert no_mark[1].pnl is None and no_mark[1].move_pct is None and no_mark[1].return_pct is None
+
+
+def test_summary_stats_pure() -> None:
+    """汇总纯计算：分段统计 / 月度聚合 / 最大回撤 / 按票汇总。"""
+    from SayuStock.utils.papertrade_periods import max_drawdown, segment_stats, stock_summaries, monthly_realized
+
+    @dataclass(frozen=True, slots=True)
+    class _Fill:
+        side: str
+        price: float
+        qty: int
+        amount: float
+        fee: float
+        realized_pnl: float
+        executed_at: datetime
+        stock_code: str
+        stock_name: str
+
+    def fill(
+        side: str, price: float, qty: int, dt: datetime, realized: float = 0.0, code: str = "000001", fee: float = 5.0
+    ) -> _Fill:
+        return _Fill(side, price, qty, price * qty, fee, realized, dt, code, "测试甲" if code == "000001" else "测试乙")
+
+    def jan(d: int) -> datetime:
+        return datetime(2026, 1, d, 10, 0)
+
+    def feb(d: int) -> datetime:
+        return datetime(2026, 2, d, 10, 0)
+
+    fills = [
+        fill("buy", 10.0, 100, jan(2)),
+        fill("sell", 12.0, 100, jan(10), realized=190.0),
+        fill("buy", 10.0, 100, jan(20)),
+        fill("sell", 9.0, 100, feb(5), realized=-105.0),
+        fill("buy", 20.0, 100, feb(10), code="000002"),
+    ]
+    periods = stock_summaries(fills, marks={"000002": (22.0, 20.05)})
+    assert len(periods) == 2
+    alpha = periods[0]
+    assert alpha.code == "000001" and len(alpha.segments) == 2 and alpha.closed_count == 2
+    assert alpha.closed_wins == 1 and alpha.realized == pytest.approx(85.0) and not alpha.has_unpriced
+    beta = periods[1]
+    assert beta.open_qty == 100 and beta.pnl == pytest.approx((22.0 - 20.05) * 100)
+
+    stats = segment_stats(tuple(s for item in periods for s in item.segments))
+    assert stats.closed == 2 and stats.open_count == 1 and stats.wins == 1
+    assert stats.win_rate_pct == pytest.approx(50.0)
+    assert stats.profit_factor == pytest.approx(190.0 / 105.0)
+    assert stats.avg_days == pytest.approx((8 + 16) / 2)
+
+    monthly = monthly_realized(fills)
+    assert monthly == [("2026-01", 190.0), ("2026-02", -105.0)]
+
+    dd = max_drawdown([100.0, 110.0, 99.0, 105.0, 97.0])
+    assert dd is not None and dd.peak_index == 1 and dd.trough_index == 4
+    assert dd.depth_pct == pytest.approx((97.0 / 110.0 - 1) * 100)
+    assert max_drawdown([100.0]) is None and max_drawdown([]) is None
+
+    unpriced = stock_summaries(fills, marks={})
+    assert unpriced[1].has_unpriced and unpriced[1].pnl == pytest.approx(0.0)

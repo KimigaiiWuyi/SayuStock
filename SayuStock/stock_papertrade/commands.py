@@ -22,6 +22,7 @@
 | ``模拟盘买卖点/成交 [盘名/股票]`` | 所有人 | 同「模拟盘自选 <股票>」；省略股票=该盘最近成交的票 |
 | ``模拟盘查看/收益 <盘名>`` | 所有人 | 查询（必须带盘名） |
 | ``模拟盘记录 <盘名> [股票]`` | 所有人 | 不带股票=最近 20 笔流水；带股票=该票日 K 买卖点 |
+| ``模拟盘汇总/战绩 [盘名]`` | 所有人 | 整盘战绩图：指标卡 + 净值曲线(叠沪深300) + 月度盈亏 + 按票汇总 |
 | ``模拟盘排行`` | 管理员 | 跨盘收益排行 |
 | ``模拟盘查询 <盘名>`` | 管理员 | 单盘明细 |
 """
@@ -35,7 +36,13 @@ from gsuid_core.models import Event
 
 from . import db as _db, strategies as _strat, cross_group as _cross, account_scope as _scope
 from .sv import sv_papertrade, sv_papertrade_watchlist
-from .render import draw_leaderboard, draw_account_view, draw_papertrade_trades, build_holdings_snapshot_image
+from .render import (
+    draw_leaderboard,
+    draw_account_view,
+    draw_papertrade_trades,
+    draw_papertrade_summary,
+    build_holdings_snapshot_image,
+)
 from .permissions import check_admin
 from ..utils.market import get_market
 from .trading_calendar import is_trading_time, is_a_share_trading_day
@@ -1005,6 +1012,36 @@ async def send_records(bot: Bot, ev: Event) -> list[str] | None:
         pnl = f" 盈{t.realized_pnl:+.0f}" if t.side == "sell" and t.realized_pnl else ""
         lines.append(f"[{at}] {side} {t.stock_name or t.stock_code} {t.qty}@{t.price:.2f} 费{t.fee:.1f}{pnl}")
     await bot.send("\n".join(lines))
+
+
+@sv_papertrade_watchlist.on_fullmatch(("模拟盘汇总", "模拟盘战绩"), block=True)
+@sv_papertrade_watchlist.on_prefix(
+    ("模拟盘汇总", "模拟盘战绩"),
+    block=True,
+    to_ai="""出模拟盘整盘战绩汇总图（交易口径，不是单票）。
+
+    当用户问「模拟盘汇总」「模拟盘战绩」「模拟盘总体收益怎么样」「胜率多少」
+    「模拟盘回撤」「每个月赚多少」时调用。
+
+    图上：六张关键指标卡（成交笔数 / 已实现盈亏 / 胜率 / 盈亏比 / 平均持有天数 / 累计收益率）；
+    净值曲线叠加沪深 300（均按首日归一），绿色竖带标最大回撤区间；
+    月度已实现盈亏柱状图；按票汇总表（段数 / 胜负 / 投入 / 盈亏 / 收益率，按盈亏降序）。
+    胜率主口径按完整持仓区间（建仓到清仓算一次），附按卖出笔数口径。
+
+    Args:
+        text: 可省略。盘名；省略 = 默认盘
+    """,
+)
+async def send_summary(bot: Bot, ev: Event) -> list[str] | None:
+    """用户命令：模拟盘汇总 / 模拟盘战绩 → 整盘战绩总览图。"""
+    from gsuid_core.logger import logger
+
+    logger.info("[SayuStock] 开始执行[模拟盘汇总]")
+    text = _scope.normalize_account_name(ev.text or "")
+    account = await _scope.resolve_account(name=text, fallback_default=not text)
+    if account is None:
+        return await bot.send(_scope.not_opened_message(name=text))
+    await bot.send(await draw_papertrade_summary(account.id or 0))
 
 
 @sv_papertrade.on_fullmatch(
