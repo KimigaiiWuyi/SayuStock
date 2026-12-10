@@ -55,13 +55,13 @@ stock_papertrade/
 | `SayuPaperSnapshot` | 日净值（`account_id`） |
 | `SayuPaperAgentPool` | 候选池（`account_id`） |
 | `SayuPaperWatchlist` | 观察列表（`account_id`） |
-| `SayuPaperBroadcastTarget` | 播报订阅：`account_id` × `group_id`，**必须含 `ws_bot_id` / `bot_self_id`** |
+| `SayuPaperBroadcastTarget` | 播报订阅：`account_id` × `group_id`，**必须含 `ws_bot_id` / `bot_self_id` / `real_bot_id`** |
 | `SayuMacroEvent`（`macro_models.py`） | **全局一张**宏观重大事件：`slug` 唯一、`status` open/settled、`severity` 1~5、`direction`、`result`、`last_checked_at`；不按 `account_id` 分区 |
 
 子表里保留的 `group_id` / `bot_id` **只是建盘原群的排障字段**，不参与查询路由。
 
-`ws_bot_id` / `bot_self_id` 不是可选项：`emit_proactive_message` 靠它们找到连接实例并拼
-`session_id`，缺了会投错群或直接投不出去。
+`ws_bot_id` / `bot_self_id` / `real_bot_id` 不是可选项：`broadcast` 靠它们选连接、拼
+`session_id` 并保留 `onebot:red` 等变体后缀，缺了会投错群、串线或发不出。
 
 WebConsole：`SayuPaper*Admin` 注册到管理后台。
 

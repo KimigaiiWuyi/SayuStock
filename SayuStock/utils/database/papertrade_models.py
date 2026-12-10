@@ -26,6 +26,12 @@ DEFAULT_ACCOUNT_NAME: str = "默认模拟盘"
 DEFAULT_STRATEGY_ID: str = "multi_factor"
 
 
+def platform_family(raw_bot_id: str) -> str:
+    """提取平台族名（如 ``onebot:red`` → ``onebot``）。"""
+    clean = (raw_bot_id or "").strip()
+    return clean.split(":", 1)[0] if ":" in clean else clean
+
+
 # ============================================================
 # 1) 账户表
 # ============================================================
@@ -223,15 +229,13 @@ class SayuPaperAgentPool(BaseIDModel, table=True):
 class SayuPaperBroadcastTarget(BaseIDModel, table=True):
     """模拟盘播报目标（成交冒泡推到哪些群）。
 
-    ``ws_bot_id`` / ``bot_self_id`` 不是冗余：``emit_proactive_message`` **只按**
-    ``Event.WS_BOT_ID`` 选连接，缺了会直接发送失败（群里像静默）。迁移种子留空时
-    由 ``broadcast._bind_live_ws`` 回退到当前在线连接。``Event.session_id`` 也是
-    ``{WS_BOT_ID}:{bot_id}:{bot_self_id}:group:{group_id}``，缺字段会拼出对不上
-    的伪会话，让心跳去重与 AI 会话历史都记错账。最好在目标群重发「模拟盘推送添加」。
+    ``ws_bot_id`` / ``bot_self_id`` / ``real_bot_id`` 不是冗余：前者选 WS 连接，
+    中间字段拼 ``Event.session_id``，后者保留 ``onebot:red`` 这类完整平台路由。
+    缺字段会拼出对不上的伪会话，或让变体适配器收到错误 ``MessageSend.bot_id``。
 
-    这三个字段在「模拟盘推送添加」命令执行时从当前 ``ev`` 直接抄——命令就是在
+    这些字段在「模拟盘推送添加」命令执行时从当前 ``ev`` 直接抄——命令就是在
     目标群里发的，此刻的 ev 正是"这个群收得到消息"的权威来源。迁移种子没有 ev
-    可抄，留空串退化到兜底连接，属可接受降级。
+    可抄，留空串退化到受约束的兜底连接，属可接受降级。
     """
 
     __table_args__ = (
@@ -246,6 +250,11 @@ class SayuPaperBroadcastTarget(BaseIDModel, table=True):
 
     account_id: int = Field(title="模拟盘账户 ID", index=True)
     bot_id: str = Field(default="", title="发送用 bot（适配器名）", index=True)
+    real_bot_id: str = Field(
+        default="",
+        title="完整平台 ID",
+        sa_column_kwargs={"server_default": ""},
+    )
     bot_self_id: str = Field(default="", title="发送用 bot 自身账号")
     ws_bot_id: str = Field(default="", title="WS 连接 ID")
     group_id: str = Field(default="", title="目标群号", index=True)
@@ -361,6 +370,8 @@ exec_list.extend(
         "ALTER TABLE sayupaperposition ADD COLUMN plan_updated_at DATETIME;",
         "ALTER TABLE sayupaperposition ADD COLUMN plan_updated_at TIMESTAMP;",
         "ALTER TABLE sayupaperposition ADD COLUMN plan_rev_count INTEGER DEFAULT 0;",
+        # 播报目标完整平台 ID（onebot:red 等变体下发路由不能丢后缀）
+        "ALTER TABLE sayupaperbroadcasttarget ADD COLUMN real_bot_id VARCHAR(128) DEFAULT '';",
     ]
 )
 

@@ -5,17 +5,14 @@ Kanban cron 里发生的，此时根本没有"触发上下文"——心跳树的
 的那个群。而一个盘可能要同时推 3 个群，Event 只有一个 group_id。
 
 所以播报目标必须是**数据**（``SayuPaperBroadcastTarget`` 表），每个目标独立
-造一个 Event 去投递。造 Event 时三个字段少一个都会投错：
+造一个 Event 去投递。造 Event 时四个字段少一个都会投错：
 
-- ``ws_bot_id`` → ``emit_proactive_message`` **只按** ``Event.WS_BOT_ID`` 在
-  ``gss.active_bot`` 里挑连接；缺了或过期会返回 False，群里看起来像静默。
-  迁移种子 / 控制台手填常常没有这个字段。本模块在投递前会回退到当前在线连接，
-  并把选中的 id 写回 Event。多适配器时仍应在目标群重发「模拟盘推送添加」锁死连接。
-- ``bot_self_id`` → 进 ``Event.session_id``。缺了 session_id 会与真实会话对不上，
-  主动消息同步进错的 AI 会话历史。
-- ``bot_id`` → 适配器类型（onebot/discord/...），路由的第一跳。
+- ``ws_bot_id`` → ``Event.WS_BOT_ID`` 用来在 ``gss.active_bot`` 里挑连接。
+- ``bot_self_id`` → 进 ``Event.session_id``，缺了会同步进错误的 AI 会话历史。
+- ``bot_id`` → 平台族（onebot/discord/...），用于能力分支与历史匹配。
+- ``real_bot_id`` → 完整平台 ID（onebot:red/...），下发时适配器按它路由。
 
-三者都在建目标那一刻从真实 Event 上抄下来存库，见 ``PaperBroadcastRepo.add``。
+四者都在建目标那一刻从真实 Event 上抄下来存库，见 ``PaperBroadcastRepo.add``。
 """
 
 from __future__ import annotations
@@ -30,6 +27,7 @@ from . import db
 from ..utils.database.papertrade_models import (
     SayuPaperAccount,
     SayuPaperBroadcastTarget,
+    platform_family,
 )
 
 ProactiveSource = Literal["heartbeat", "scheduled_task", "kanban", "tool"]
@@ -60,17 +58,21 @@ def event_for_target(target: SayuPaperBroadcastTarget) -> Event:
 
     ``user_id`` 用 ``created_by``（加这个群的人）而不是空串：``emit_proactive_message``
     会把主动消息同步进 ``user_id`` 的 AI 会话历史，空串会让所有盘的播报堆进同一条
-    "空用户"会话里。
+    "空用户"会话里。``real_bot_id`` 必须保留完整平台 ID（如 ``onebot:red``）。
     """
+    raw_bot = (target.bot_id or "").strip()
+    raw_real = (target.real_bot_id or "").strip()
+    real_bot_id = raw_real or raw_bot or "Bot"
+    bot_id = platform_family(raw_bot or real_bot_id)
     return Event(
-        bot_id=target.bot_id or "Bot",
+        bot_id=bot_id,
         bot_self_id=target.bot_self_id or "",
         user_type="group",
         group_id=target.group_id or None,
         user_id=target.created_by or "",
         user_pm=0,
         WS_BOT_ID=target.ws_bot_id or None,
-        real_bot_id=target.ws_bot_id or "",
+        real_bot_id=real_bot_id,
     )
 
 
@@ -82,29 +84,161 @@ async def _targets(account_id: int) -> List[SayuPaperBroadcastTarget]:
         return []
 
 
+_KNOWN_PLATFORM_FAMILIES: frozenset[str] = frozenset(
+    {
+        "onebot",
+        "onebot_v12",
+        "discord",
+        "telegram",
+        "kook",
+        "feishu",
+        "qq_official",
+        "qqgroup",
+        "qq_group",
+        "ntchat",
+        "chronocat",
+        "villa",
+        "dodo",
+        "wx",
+    }
+)
+
+
+def _match_platform_session_ws(event: Event, bots: dict[str, _Bot]) -> str:
+    """在活跃连接里按目标群与平台家族反查最近会话的 WS_BOT_ID。"""
+    from gsuid_core.message_history import get_history_manager
+
+    raw_target = event.group_id if event.user_type != "direct" else event.user_id
+    target_id = str(raw_target or "").strip()
+    if not target_id:
+        return ""
+    hm = get_history_manager()
+    family = platform_family(event.bot_id)
+    known_family = family if family and family != "Bot" else ""
+    want_self = (event.bot_self_id or "").strip()
+    if want_self == "0":
+        want_self = ""
+
+    infos = hm.get_all_sessions_info()
+    matched: list[tuple[int, float, str]] = []
+    for key in hm.list_sessions():
+        if hm.get_history_count(key) <= 0:
+            continue
+        ws_cand = (key.WS_BOT_ID or "").strip()
+        if not ws_cand or ws_cand not in bots:
+            continue
+        if event.user_type == "direct":
+            if key.user_type != "direct" or str(key.user_id or "") != target_id:
+                continue
+        elif key.user_type == "direct" or str(key.group_id or "") != target_id:
+            continue
+        if known_family and platform_family(key.bot_id) != known_family:
+            continue
+        key_self = (key.bot_self_id or "").strip()
+        if want_self and key_self != want_self:
+            continue
+        info = infos[key.session_id] if key.session_id in infos else {}
+        raw_access = info["last_access"] if "last_access" in info else 0.0
+        last_access = float(raw_access) if isinstance(raw_access, (int, float)) else 0.0
+        self_hit = 1 if (want_self and key_self == want_self) else 0
+        matched.append((self_hit, last_access, ws_cand))
+
+    if not matched:
+        return ""
+    if not known_family and len({ws for _, _, ws in matched}) > 1:
+        return ""
+    matched.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return matched[0][2]
+
+
+def _match_active_platform_ws(event: Event, bots: dict[str, _Bot]) -> str:
+    """历史未命中时，仅在活跃连接中存在唯一同平台标识时才路由。"""
+    real_id = (event.real_bot_id or "").strip()
+    family = platform_family(event.bot_id)
+    known_family = family if family and family != "Bot" else ""
+    if real_id and real_id != "Bot":
+        exact = [wid for wid, b in bots.items() if b.bot_id == real_id]
+        if len(exact) == 1:
+            return exact[0]
+    if known_family:
+        by_family = [wid for wid, b in bots.items() if platform_family(b.bot_id) == known_family]
+        if len(by_family) == 1:
+            return by_family[0]
+    return ""
+
+
 def _bind_live_ws(event: Event) -> _Bot | None:
     """给 Event 补上当前能用的 WS 连接。
 
-    ``emit_proactive_message`` 在 ``bot is None`` 时只认 ``event.WS_BOT_ID``；
-    迁移种子把 ws_bot_id 留空，直接投会「无可用 Bot」然后静默。
-    单连接部署回退到那一条；多连接时先用第一条并打 warning，运维应在群里补「推送添加」。
+    多连接部署只在历史会话能明确匹配目标群与同平台，或在线连接名唯一匹配同平台时换线；
+    唯一在线连接允许兜底（显式异平台连接除外），否则拒绝猜测，避免消息塞进错误适配器。
     """
     from gsuid_core.gss import gss
 
     bots = gss.active_bot
+    if not bots:
+        return None
     wanted = (event.WS_BOT_ID or "").strip()
     if wanted and wanted in bots:
         return bots[wanted]
-    if not bots:
-        return None
-    ws_id, raw = next(iter(bots.items()))
-    logger.warning(
-        f"[SayuStock][PaperTrade] 播报 Event 无有效 ws_bot_id（存的是 {wanted!r}），"
-        f"回退到在线连接 {ws_id}；请在目标群重发「模拟盘推送添加」锁死路由"
-    )
+
+    ws_id = _match_platform_session_ws(event, bots) or _match_active_platform_ws(event, bots)
+    if not ws_id:
+        if len(bots) != 1:
+            logger.warning(
+                f"[SayuStock][PaperTrade] 播报路由无法匹配目标群 group={event.group_id} "
+                f"bot_id={event.bot_id!r} self={event.bot_self_id!r}，多连接下拒绝猜测；请重发「模拟盘推送添加」"
+            )
+            return None
+        sole_id = next(iter(bots))
+        sole_family = platform_family(bots[sole_id].bot_id)
+        want_family = platform_family(event.bot_id)
+        if (
+            want_family
+            and want_family != "Bot"
+            and sole_family in _KNOWN_PLATFORM_FAMILIES
+            and sole_family != want_family
+        ):
+            logger.warning(
+                f"[SayuStock][PaperTrade] 唯一在线连接 {sole_id} 属于其他平台（目标 {want_family}），"
+                f"拒绝跨平台投递 group={event.group_id}"
+            )
+            return None
+        ws_id = sole_id
+
+    if ws_id != wanted:
+        logger.warning(
+            f"[SayuStock][PaperTrade] 播报 Event 无有效 ws_bot_id（存的是 {wanted!r}），"
+            f"使用连接 {ws_id}；请在目标群重发「模拟盘推送添加」锁死路由"
+        )
     event.WS_BOT_ID = ws_id
-    event.real_bot_id = ws_id
-    return raw
+    return bots[ws_id]
+
+
+def _resolve_event_identity(event: Event) -> None:
+    """在构造 Bot 前先补齐缺失的 bot_self_id / bot_id，避免 Bot 冻结空身份。"""
+    from gsuid_core.message_history import get_history_manager
+    from gsuid_core.ai_core.proactive.emitter import resolve_event_session_identity
+
+    prev_bot_id = event.bot_id
+    resolve_event_session_identity(event)
+    if not event.bot_id or event.bot_id == "Bot" or (event.WS_BOT_ID and event.bot_id == event.WS_BOT_ID):
+        res_bid, res_self = get_history_manager().resolve_session_identity(
+            ws_bot_id=event.WS_BOT_ID,
+            bot_id="",
+            target_type=event.user_type,
+            target_id=event.group_id if event.user_type != "direct" else event.user_id,
+        )
+        if res_bid and res_bid != "Bot":
+            event.bot_id = res_bid
+        if (not event.bot_self_id or event.bot_self_id == "0") and res_self:
+            event.bot_self_id = res_self
+    if (
+        not event.real_bot_id
+        or event.real_bot_id == "Bot"
+        or (event.bot_id != prev_bot_id and event.real_bot_id == prev_bot_id)
+    ):
+        event.real_bot_id = event.bot_id
 
 
 async def _call_emitter(
@@ -144,15 +278,19 @@ async def _emit(
             f"[SayuStock][PaperTrade] 无在线 Bot，跳过播报 group={event.group_id} ws_bot_id={event.WS_BOT_ID!r}"
         )
         return False
+    _resolve_event_identity(event)
     bot = Bot(raw, event)
-    return await _call_emitter(
-        event=event,
-        message=message,
-        source=source,
-        trigger_reason=trigger_reason,
-        suppress_when_heartbeat_recent=suppress_when_heartbeat_recent,
-        bot=bot,
-    )
+    from gsuid_core.ai_core.inbox.turn import detached_turn_scope
+
+    with detached_turn_scope():
+        return await _call_emitter(
+            event=event,
+            message=message,
+            source=source,
+            trigger_reason=trigger_reason,
+            suppress_when_heartbeat_recent=suppress_when_heartbeat_recent,
+            bot=bot,
+        )
 
 
 async def broadcast_text(

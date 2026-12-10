@@ -49,7 +49,11 @@ from SayuStock.stock_papertrade.strategy import (
     indicators_have_entry_take,
 )
 from SayuStock.stock_papertrade.strategies.base import GateInput
-from SayuStock.utils.database.papertrade_models import SayuPaperAccount, SayuPaperPosition
+from SayuStock.utils.database.papertrade_models import (
+    SayuPaperAccount,
+    SayuPaperPosition,
+    SayuPaperBroadcastTarget,
+)
 from SayuStock.stock_papertrade.strategies.volume_extremum import (
     evaluate_location,
     measure_from_ohlcv,
@@ -864,19 +868,8 @@ def test_v2_migration_and_orphan_ledger_heal(tmp_path: Path) -> None:
         account_id INTEGER
     )
     """
-    broadcast_ddl = """
-    CREATE TABLE sayupaperbroadcasttarget (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        account_id INTEGER NOT NULL DEFAULT 0,
-        bot_id TEXT NOT NULL DEFAULT '',
-        bot_self_id TEXT NOT NULL DEFAULT '',
-        ws_bot_id TEXT NOT NULL DEFAULT '',
-        group_id TEXT NOT NULL DEFAULT '',
-        enabled INTEGER NOT NULL DEFAULT 1,
-        created_by TEXT NOT NULL DEFAULT '',
-        created_at TIMESTAMP
-    )
-    """
+    # 使用真实 SQLModel DDL 建表，避免手写测试 DDL 掩盖 NOT NULL / DEFAULT 缺陷
+    broadcast_ddl = str(CreateTable(SayuPaperBroadcastTarget.__table__).compile(dialect=sqlite.dialect()))
     heal_alters = (
         "ALTER TABLE sayupaperposition ADD COLUMN qty INTEGER DEFAULT 0",
         "ALTER TABLE sayupaperposition ADD COLUMN stock_name TEXT DEFAULT ''",
@@ -988,6 +981,28 @@ def test_v2_migration_and_orphan_ledger_heal(tmp_path: Path) -> None:
                 ).scalar()
                 or 0
             )
+            acc2 = int(
+                (
+                    await s.execute(
+                        text(
+                            "INSERT INTO sayupaperaccount (group_id, bot_id, created_at, cash, initial_cash) "
+                            "VALUES ('222', 'onebot', '2025-01-01 09:00:00', 1000000.0, 1000000.0) RETURNING id"
+                        )
+                    )
+                ).scalar()
+                or 0
+            )
+            acc3 = int(
+                (
+                    await s.execute(
+                        text(
+                            "INSERT INTO sayupaperaccount (group_id, bot_id, created_at, cash, initial_cash) "
+                            "VALUES ('333', 'discord', '2025-01-01 09:00:00', 1000000.0, 1000000.0) RETURNING id"
+                        )
+                    )
+                ).scalar()
+                or 0
+            )
             await s.execute(
                 text(
                     "INSERT INTO sayupaperposition (account_id, group_id, bot_id, stock_code, stock_name, "
@@ -1032,6 +1047,26 @@ def test_v2_migration_and_orphan_ledger_heal(tmp_path: Path) -> None:
                 ),
                 {"a": acc},
             )
+            # 同群唯一路由（含 onebot:red 变体及仅缺 real_bot_id 的旧行）可回填；跨群/多 Bot 冲突不猜
+            await s.execute(
+                text(
+                    "INSERT INTO sayupaperbroadcasttarget "
+                    "(account_id, bot_id, bot_self_id, ws_bot_id, real_bot_id, group_id, enabled, created_at) VALUES "
+                    "(:a, 'onebot', '', '', '', 'grp_same', 1, CURRENT_TIMESTAMP), "
+                    "(:a2, 'onebot', 'bot_1', 'ws_1', 'onebot:red', 'grp_same', 1, CURRENT_TIMESTAMP), "
+                    "(:a, 'onebot', 'bot_1', 'ws_1', '', 'grp_legacy_real', 1, CURRENT_TIMESTAMP), "
+                    "(:a2, 'onebot', 'bot_1', 'ws_1', 'onebot:red', 'grp_legacy_real', 1, CURRENT_TIMESTAMP), "
+                    "(:a, 'onebot', '', '', '', 'grp_lone', 1, CURRENT_TIMESTAMP), "
+                    "(:a2, 'onebot', 'bot_1', 'ws_1', 'onebot:red', 'grp_full', 1, CURRENT_TIMESTAMP), "
+                    "(:a, 'discord', '', '', '', 'grp_ambig', 1, CURRENT_TIMESTAMP), "
+                    "(:a2, 'discord', 'dc_1', 'ws_dc_1', 'discord', 'grp_ambig', 1, CURRENT_TIMESTAMP), "
+                    "(:a3, 'discord', 'dc_2', 'ws_dc_2', 'discord', 'grp_ambig', 1, CURRENT_TIMESTAMP), "
+                    "(:a, 'onebot', '', '', '', 'grp_var_ambig', 1, CURRENT_TIMESTAMP), "
+                    "(:a2, 'onebot', 'bot_1', 'ws_1', 'onebot:red', 'grp_var_ambig', 1, CURRENT_TIMESTAMP), "
+                    "(:a3, 'onebot', 'bot_2', 'ws_2', 'onebot:napcat', 'grp_var_ambig', 1, CURRENT_TIMESTAMP)"
+                ),
+                {"a": acc, "a2": acc2, "a3": acc3},
+            )
             await s.commit()
 
         first = await mig.heal_orphan_ledger()
@@ -1039,6 +1074,7 @@ def test_v2_migration_and_orphan_ledger_heal(tmp_path: Path) -> None:
         assert first["orphans"][0]["stock_code"] == "300308" and second["orphans"] == []
         assert first["cash_restated"] and second["cash_restated"] == []
         assert first["positions_plan_healed"] == 2 and second["positions_plan_healed"] == 0
+        assert first["broadcast_filled"] == 2 and second["broadcast_filled"] == 0
         async with maker() as s:
             codes = [
                 str(r[0])
@@ -1061,6 +1097,44 @@ def test_v2_migration_and_orphan_ledger_heal(tmp_path: Path) -> None:
             assert abs(float(midea_plan[1]) + 0.055) < 1e-4
             assert abs(float(midea_plan[2]) - 88.21 * 1.1) < 0.01
             assert abs(float(moutai_stop) - 1480.0) < 0.001
+            bc_rows = {
+                str(r[0]): (str(r[1]), str(r[2]), str(r[3]))
+                for r in (
+                    await s.execute(
+                        text(
+                            "SELECT group_id, bot_self_id, ws_bot_id, real_bot_id FROM sayupaperbroadcasttarget "
+                            "WHERE account_id = :a AND group_id IN "
+                            "('grp_same', 'grp_legacy_real', 'grp_lone', 'grp_ambig', 'grp_var_ambig')"
+                        ),
+                        {"a": acc},
+                    )
+                ).all()
+            }
+            assert bc_rows == {
+                "grp_same": ("bot_1", "ws_1", "onebot:red"),
+                "grp_legacy_real": ("bot_1", "ws_1", "onebot:red"),
+                "grp_lone": ("", "", ""),
+                "grp_ambig": ("", "", ""),
+                "grp_var_ambig": ("", "", ""),
+            }
+
+        # 验证 PaperBroadcastRepo.add_from_event 归一化家族 bot_id 并持久化 real_bot_id
+        from gsuid_core.models import Event
+
+        with patch("gsuid_core.utils.database.base_models.async_maker", maker):
+            ev_var = Event(
+                bot_id="onebot:red",
+                bot_self_id="bot_9",
+                user_type="group",
+                group_id="grp_repo_test",
+                user_id="u_test",
+                WS_BOT_ID="ws_9",
+                real_bot_id="onebot:red",
+            )
+            added = await db.PaperBroadcastRepo.add_from_event(acc, ev_var)
+            assert added is not None
+            assert added.bot_id == "onebot" and added.real_bot_id == "onebot:red"
+            assert added.ws_bot_id == "ws_9" and added.bot_self_id == "bot_9"
 
     asyncio.run(_run_on_db("v2", _test_v2))
     asyncio.run(_run_on_db("heal", _test_heal))

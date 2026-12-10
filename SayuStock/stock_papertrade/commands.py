@@ -78,21 +78,11 @@ async def _resolve_query_account(bot: Bot, raw_name: str) -> SayuPaperAccount | 
 async def _subscribe_current_group(ev: Event, account_id: int) -> None:
     """把当前群登记为该盘的播报目标。
 
-    ``ws_bot_id`` / ``bot_self_id`` 必须**在这一刻**从真实 Event 上抄下来存库：
-    播报发生在 cron 里，那时没有任何 Event 可以参照，而 ``emit_proactive_message``
-    要靠 ``ws_bot_id`` 在 ``gss.active_bot`` 里挑对连接。少了它多适配器部署下会把
-    QQ 的消息投进 Discord 的连接，静默失败。
+    ``ws_bot_id`` / ``bot_self_id`` / ``real_bot_id`` 必须**在这一刻**从真实 Event 上
+    抄下来存库：播报发生在 cron 里，那时没有任何 Event 可以参照，缺路由在多适配器下
+    会投错或静默失败。
     """
-    if not ev.group_id:
-        return
-    await _db.PaperBroadcastRepo.add(
-        account_id,
-        bot_id=ev.bot_id or "",
-        group_id=str(ev.group_id),
-        bot_self_id=ev.bot_self_id or "",
-        ws_bot_id=ev.WS_BOT_ID or ev.real_bot_id or "",
-        created_by=str(ev.user_id),
-    )
+    await _db.PaperBroadcastRepo.add_from_event(account_id, ev)
 
 
 # ============================================================

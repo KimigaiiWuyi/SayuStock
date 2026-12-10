@@ -446,14 +446,7 @@ async def send_dry_run(bot: Bot, ev: Event) -> list[str] | None:
         return await bot.send(f"⚠️ 压测盘创建失败: {type(e).__name__}: {e}")
     account_id: int = dry_acc.id or 0
     # 订阅本群，让压测里的成交冒泡真的推得出来（这也是在验播报链路）
-    await _db.PaperBroadcastRepo.add(
-        account_id,
-        bot_id=bot_id,
-        group_id=group_id,
-        bot_self_id=ev.bot_self_id or "",
-        ws_bot_id=ev.WS_BOT_ID or ev.real_bot_id or "",
-        created_by=str(ev.user_id),
-    )
+    await _db.PaperBroadcastRepo.add_from_event(account_id, ev, group_id=group_id)
 
     # 顶层 lazy import 失败时给清楚报错；不进 preflight
     try:

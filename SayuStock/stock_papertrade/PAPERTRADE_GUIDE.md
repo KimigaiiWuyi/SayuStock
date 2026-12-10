@@ -292,7 +292,9 @@ SayuStock 插件里的"模拟盘"长期能力：
 1. **成交冒泡是系统级确定性行为**：`papertrade_trade_insert` 一成功就调
    `broadcast.broadcast_fill` → `emit_proactive_message` 推成交行 + 一行原因，buy/sell
    都推、**永不遗漏、也永不重复**。原因来自本笔 `reason`（空则只推成交行），不依赖
-   决策代理最终输出——保证"全部买卖都在群里公布"。
+   决策代理最终输出——保证"全部买卖都在群里公布"。播报构造 `Event` 时使用持久化的
+   完整 `real_bot_id`、先补齐 `bot_self_id` 再建 `Bot`，并在 `detached_turn_scope()`
+   内扇出；启动自愈只在同群同平台路由唯一时回填空路由，歧义行留空并要求重发推送添加。
 2. **决策代理最终永远只输出 `<<NO_BROADCAST>>`**：框架 kanban `_run_one_task_node` +
    `_strip_no_broadcast` 据此**跳过 relay/notify**（人格转译推群），所以决策推理 / 候选池
    汇总 / 全 hold 简报**绝不会**被推到群里。init-time 立即决策同理——

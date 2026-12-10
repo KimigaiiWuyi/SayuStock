@@ -16,6 +16,7 @@ from sqlalchemy import or_, and_, case, func, select
 from sqlalchemy.engine import Result, CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from gsuid_core.models import Event
 from gsuid_core.utils.database.base_models import with_session
 
 from .matcher import apply_fill_qty_cost, cash_delta_for_fill
@@ -31,6 +32,7 @@ from ..utils.database.papertrade_models import (
     SayuPaperAgentPool,
     SayuPaperWatchlist,
     SayuPaperBroadcastTarget,
+    platform_family,
 )
 
 
@@ -1482,16 +1484,32 @@ class PaperBroadcastRepo:
         *,
         bot_self_id: str = "",
         ws_bot_id: str = "",
+        real_bot_id: str = "",
         created_by: Optional[str] = None,
     ) -> SayuPaperBroadcastTarget:
+        raw_bot = (bot_id or "").strip()
+        raw_real = (real_bot_id or "").strip()
+        norm_bot = platform_family(raw_bot or raw_real)
+        norm_real = raw_real or (raw_bot if ":" in raw_bot else "")
         stmt = select(SayuPaperBroadcastTarget).where(
             and_(
                 col(SayuPaperBroadcastTarget.account_id) == account_id,
-                col(SayuPaperBroadcastTarget.bot_id) == bot_id,
+                col(SayuPaperBroadcastTarget.bot_id) == norm_bot,
                 col(SayuPaperBroadcastTarget.group_id) == group_id,
             )
         )
         existing = (await session.execute(stmt)).scalars().first()
+        if existing is None and raw_bot and raw_bot != norm_bot:
+            legacy_stmt = select(SayuPaperBroadcastTarget).where(
+                and_(
+                    col(SayuPaperBroadcastTarget.account_id) == account_id,
+                    col(SayuPaperBroadcastTarget.bot_id) == raw_bot,
+                    col(SayuPaperBroadcastTarget.group_id) == group_id,
+                )
+            )
+            existing = (await session.execute(legacy_stmt)).scalars().first()
+            if existing is not None:
+                existing.bot_id = norm_bot
         if existing is not None:
             existing.enabled = 1
             # 重发命令时顺手补齐路由字段（迁移种子留空的那些就是靠这个补上的）
@@ -1499,12 +1517,15 @@ class PaperBroadcastRepo:
                 existing.ws_bot_id = ws_bot_id
             if bot_self_id:
                 existing.bot_self_id = bot_self_id
+            if norm_real:
+                existing.real_bot_id = norm_real
             session.add(existing)
             await session.flush()
             return existing
         item = SayuPaperBroadcastTarget(
             account_id=account_id,
-            bot_id=bot_id,
+            bot_id=norm_bot,
+            real_bot_id=norm_real,
             bot_self_id=bot_self_id,
             ws_bot_id=ws_bot_id,
             group_id=group_id,
@@ -1514,6 +1535,28 @@ class PaperBroadcastRepo:
         session.add(item)
         await session.flush()
         return item
+
+    @classmethod
+    async def add_from_event(
+        cls,
+        account_id: int,
+        ev: Event,
+        *,
+        group_id: Optional[str] = None,
+    ) -> Optional[SayuPaperBroadcastTarget]:
+        """从实时 ``Event`` 提取四段播报路由字段并幂等入库。"""
+        gid = (group_id if group_id is not None else str(ev.group_id or "")).strip()
+        if not gid:
+            return None
+        return await cls.add(
+            account_id,
+            bot_id=ev.bot_id or "",
+            group_id=gid,
+            bot_self_id=ev.bot_self_id or "",
+            ws_bot_id=ev.WS_BOT_ID or "",
+            real_bot_id=ev.real_bot_id or ev.bot_id or "",
+            created_by=str(ev.user_id),
+        )
 
     @classmethod
     @with_session

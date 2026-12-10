@@ -207,19 +207,142 @@ def test_account_scope_read_write_and_grant_isolation(monkeypatch: pytest.Monkey
 
 
 def test_broadcast_event_routing_and_resilient_fanout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """播报 Event 保留群与发起者隔离字段，单群失败不阻塞其他订阅群。"""
+    """播报 Event 保留群与平台路由字段、构造 Bot 前补齐身份、隔离前台轮次，单群失败不阻塞其他群。"""
+    from gsuid_core.bot import Bot, _Bot
+    from gsuid_core.gss import gss
+    from gsuid_core.models import Event
+    from gsuid_core.message_history import get_history_manager
+    from gsuid_core.ai_core.inbox.turn import InboxTurn, bind_turn, reset_turn, current_turn
+
     target = SayuPaperBroadcastTarget(
-        account_id=2, bot_id="onebot", bot_self_id="bot1", group_id="8888", created_by="u1"
+        account_id=2,
+        bot_id="onebot",
+        real_bot_id="onebot:red",
+        bot_self_id="bot1",
+        ws_bot_id="ws_conn_1",
+        group_id="8888",
+        created_by="u1",
     )
     ev = bc.event_for_target(target)
     assert ev.group_id == "8888" and ev.user_id == "u1" and ev.user_type == "group"
+    assert ev.bot_id == "onebot" and ev.WS_BOT_ID == "ws_conn_1" and ev.real_bot_id == "onebot:red"
+
+    # _bind_live_ws 回退到在线连接时只改 WS_BOT_ID，不得把 real_bot_id 覆写成 ws_bot_id
+    fallback_ev = bc.event_for_target(
+        SayuPaperBroadcastTarget(
+            account_id=2, bot_id="onebot", real_bot_id="onebot:red", bot_self_id="", ws_bot_id="", group_id="9999"
+        )
+    )
+    fake_raw = _Bot("ws_live")
+    monkeypatch.setattr(gss, "active_bot", {"ws_live": fake_raw})
+    assert bc._bind_live_ws(fallback_ev) is fake_raw
+    assert fallback_ev.WS_BOT_ID == "ws_live" and fallback_ev.real_bot_id == "onebot:red"
+
+    # 历史单连接通用网关（Nonebot/AstrBot 等）无论 ws_bot_id 留空或轮换都保持兼容
+    nonebot_raw = _Bot("Nonebot")
+    monkeypatch.setattr(gss, "active_bot", {"Nonebot": nonebot_raw})
+    legacy_single = bc.event_for_target(
+        SayuPaperBroadcastTarget(
+            account_id=2, bot_id="onebot", real_bot_id="", bot_self_id="", ws_bot_id="Nonebot_old", group_id="9999"
+        )
+    )
+    assert bc._bind_live_ws(legacy_single) is nonebot_raw and legacy_single.WS_BOT_ID == "Nonebot"
+
+    # 单连接若明确是其他已知平台（如仅 discord 在线）也不跨平台误投
+    monkeypatch.setattr(gss, "active_bot", {"discord": _Bot("discord")})
+    discord_target = SayuPaperBroadcastTarget(account_id=2, bot_id="onebot", group_id="9999")
+    assert bc._bind_live_ws(bc.event_for_target(discord_target)) is None
+
+    # 历史脏行若把 ws_bot_id 填进了 bot_id，_resolve_event_identity 同步修正 bot_id 与 real_bot_id
+    hm = get_history_manager()
+    dirty_seed = Event(
+        bot_id="onebot",
+        bot_self_id="ob_dirty_1",
+        user_type="group",
+        group_id="9995",
+        user_id="u1",
+        WS_BOT_ID="ws_live",
+        real_bot_id="onebot",
+    )
+    hm.delete_session(dirty_seed)
+    hm.add_message(dirty_seed, "user", "测试消息", user_name="测试用户A")
+    monkeypatch.setattr(gss, "active_bot", {"ws_live": fake_raw})
+    dirty_ev = bc.event_for_target(
+        SayuPaperBroadcastTarget(
+            account_id=2, bot_id="ws_live", real_bot_id="", bot_self_id="ob_dirty_1", ws_bot_id="", group_id="9995"
+        )
+    )
+    assert bc._bind_live_ws(dirty_ev) is fake_raw
+    bc._resolve_event_identity(dirty_ev)
+    assert dirty_ev.bot_id == "onebot" and dirty_ev.real_bot_id == "onebot"
+    hm.delete_session(dirty_seed)
+
+    # 老库若 bot_id 误存了变体后缀，event_for_target 自动归一化家族并保留完整后缀
+    legacy_variant_ev = bc.event_for_target(
+        SayuPaperBroadcastTarget(account_id=2, bot_id="onebot:red", real_bot_id="", group_id="9999")
+    )
+    assert legacy_variant_ev.bot_id == "onebot" and legacy_variant_ev.real_bot_id == "onebot:red"
+
+    ambiguous_ev = bc.event_for_target(
+        SayuPaperBroadcastTarget(account_id=2, bot_id="onebot", bot_self_id="", ws_bot_id="", group_id="9998")
+    )
+    wrong_platform_ev = Event(
+        bot_id="discord",
+        bot_self_id="dc_1",
+        user_type="group",
+        group_id="9998",
+        user_id="u1",
+        WS_BOT_ID="ws_a",
+        real_bot_id="discord",
+    )
+    hm.delete_session(wrong_platform_ev)
+    hm.add_message(wrong_platform_ev, "user", "测试消息", user_name="测试用户A")
+    monkeypatch.setattr(gss, "active_bot", {"ws_a": _Bot("ws_a"), "ws_b": _Bot("ws_b")})
+    assert bc._bind_live_ws(ambiguous_ev) is None
+
+    # 同群存在较新异平台会话时，仍能命中较早的同平台在线连接（不被异平台遮蔽）
+    ob_9998 = Event(
+        bot_id="onebot",
+        bot_self_id="ob_1",
+        user_type="group",
+        group_id="9998",
+        user_id="u1",
+        WS_BOT_ID="ws_b",
+        real_bot_id="onebot:red",
+    )
+    hm.delete_session(ob_9998)
+    hm.add_message(ob_9998, "user", "测试消息", user_name="测试用户A")
+    shadowed_ev = bc.event_for_target(
+        SayuPaperBroadcastTarget(
+            account_id=2, bot_id="onebot", real_bot_id="onebot:red", bot_self_id="", ws_bot_id="", group_id="9998"
+        )
+    )
+    assert bc._bind_live_ws(shadowed_ev) is gss.active_bot["ws_b"]
+
+    # 多连接无同群本平台历史时，若在线连接名唯一匹配平台仍可直达
+    onebot_direct = _Bot("onebot")
+    monkeypatch.setattr(gss, "active_bot", {"ws_a": _Bot("ws_a"), "onebot": onebot_direct})
+    no_hist_ev = bc.event_for_target(
+        SayuPaperBroadcastTarget(
+            account_id=2, bot_id="onebot", real_bot_id="onebot:red", bot_self_id="", ws_bot_id="", group_id="9998"
+        )
+    )
+    assert bc._bind_live_ws(no_hist_ev) is onebot_direct
+    hm.delete_session(wrong_platform_ev)
+    hm.delete_session(ob_9998)
+    monkeypatch.setattr(gss, "active_bot", {"ws_live": fake_raw})
 
     acc = SayuPaperAccount(id=2, name="积极盘", cash=1e6)
     targets = [
-        SayuPaperBroadcastTarget(account_id=2, bot_id="onebot", group_id="bad_grp", created_by="u1"),
-        SayuPaperBroadcastTarget(account_id=2, bot_id="onebot", group_id="good_grp", created_by="u1"),
+        SayuPaperBroadcastTarget(
+            account_id=2, bot_id="onebot", real_bot_id="onebot:red", group_id="bad_grp", created_by="u1"
+        ),
+        SayuPaperBroadcastTarget(
+            account_id=2, bot_id="onebot", real_bot_id="onebot:red", group_id="good_grp", created_by="u1"
+        ),
     ]
     delivered: list[str] = []
+    seen_state: list[tuple[object, str, str]] = []
 
     async def _list_targets(_aid: int, *, enabled_only: bool = True) -> list[SayuPaperBroadcastTarget]:
         _ = enabled_only
@@ -227,11 +350,13 @@ def test_broadcast_event_routing_and_resilient_fanout(monkeypatch: pytest.Monkey
 
     async def _emit(
         *,
-        event: object,
+        event: Event,
         message: str,
+        bot: Bot,
         **_kwargs: object,
     ) -> bool:
-        gid = getattr(event, "group_id", "")
+        gid = event.group_id or ""
+        seen_state.append((current_turn(), bot.bot_self_id, event.real_bot_id))
         if gid == "bad_grp":
             raise RuntimeError("bot offline")
         delivered.append(f"{gid}:{message}")
@@ -240,13 +365,31 @@ def test_broadcast_event_routing_and_resilient_fanout(monkeypatch: pytest.Monkey
     async def _get_acc(_aid: int) -> SayuPaperAccount:
         return acc
 
+    seed_ev = Event(
+        bot_id="onebot",
+        bot_self_id="bot_resolved_1",
+        user_type="group",
+        group_id="good_grp",
+        user_id="u1",
+        WS_BOT_ID="ws_live",
+        real_bot_id="onebot:red",
+    )
+    hm.delete_session(seed_ev)
+    hm.add_message(seed_ev, "user", "测试消息", user_name="测试用户A")
+
     monkeypatch.setattr(pt_db.PaperBroadcastRepo, "list_by_account", _list_targets)
     monkeypatch.setattr(pt_db.PaperAccountRepo, "get_by_id", _get_acc)
-    monkeypatch.setattr(bc, "_bind_live_ws", lambda e: e)
     monkeypatch.setattr(bc, "_call_emitter", _emit)
 
-    sent = asyncio.run(bc.broadcast_text(2, "买入测试", trigger_reason="test"))
+    stale_turn = InboxTurn(session_id="group:9999", persona_name="测试人格", entries=(), from_seq=0, head_seq=1)
+    tok = bind_turn(stale_turn)
+    try:
+        sent = asyncio.run(bc.broadcast_text(2, "买入测试", trigger_reason="test"))
+    finally:
+        reset_turn(tok)
+        hm.delete_session(seed_ev)
     assert sent == 1 and delivered == ["good_grp:买入测试"]
+    assert seen_state == [(None, "", "onebot:red"), (None, "bot_resolved_1", "onebot:red")]
     line = bc.format_fill_line(
         account_name="积极盘",
         side="sell",

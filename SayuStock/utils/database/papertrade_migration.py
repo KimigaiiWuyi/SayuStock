@@ -36,7 +36,7 @@ from gsuid_core.logger import logger
 from gsuid_core.server import on_core_start_before
 from gsuid_core.utils.database.base_models import async_maker
 
-from .papertrade_models import DEFAULT_STRATEGY_ID, DEFAULT_ACCOUNT_NAME
+from .papertrade_models import DEFAULT_STRATEGY_ID, DEFAULT_ACCOUNT_NAME, platform_family
 
 _ACCOUNT_TABLE = "sayupaperaccount"
 _BROADCAST_TABLE = "sayupaperbroadcasttarget"
@@ -240,20 +240,31 @@ async def _seed_broadcast_targets(session: AsyncSession) -> None:
     if origin_group and origin_group not in seeds:
         seeds.append(origin_group)
 
+    has_real = await _has_column(session, _BROADCAST_TABLE, "real_bot_id")
+    norm_bot = platform_family(bot_id)
+    real_seed = bot_id.strip() if ":" in bot_id else ""
     for gid in seeds:
         # ws_bot_id / bot_self_id 迁移期无 ev 可抄，留空；投递时 broadcast 会回退在线连接。
         # 运维应在每个目标群重发一次「模拟盘推送添加」补齐，避免多适配器挑错线。
-        await _exec(
-            session,
-            (
+        if has_real:
+            sql = (
+                f"INSERT INTO {_BROADCAST_TABLE} "
+                f"(account_id, bot_id, real_bot_id, bot_self_id, ws_bot_id, group_id, enabled, created_by, created_at) "
+                f"VALUES ({acc_id}, '{_sql_escape(norm_bot)}', '{_sql_escape(real_seed)}', '', '', "
+                f"'{_sql_escape(gid)}', 1, 'migration', CURRENT_TIMESTAMP)"
+            )
+        else:
+            sql = (
                 f"INSERT INTO {_BROADCAST_TABLE} "
                 f"(account_id, bot_id, bot_self_id, ws_bot_id, group_id, enabled, created_by, created_at) "
-                f"VALUES ({acc_id}, '{_sql_escape(bot_id)}', '', '', '{_sql_escape(gid)}', 1, 'migration', "
+                f"VALUES ({acc_id}, '{_sql_escape(norm_bot)}', '', '', '{_sql_escape(gid)}', 1, 'migration', "
                 f"CURRENT_TIMESTAMP)"
-            ),
-            label=f"播报种子 account={acc_id} → 群 {gid}",
-        )
-        logger.info(f"{_LOG} 播报种子：默认模拟盘 → 群 {gid}（ws_bot_id 待补，建议重发「模拟盘推送添加」）")
+            )
+        ok = await _exec(session, sql, label=f"播报种子 account={acc_id} → 群 {gid}")
+        if ok:
+            logger.info(f"{_LOG} 播报种子：默认模拟盘 → 群 {gid}（ws_bot_id 待补，建议重发「模拟盘推送添加」）")
+        else:
+            logger.warning(f"{_LOG} 播报种子写入失败：默认模拟盘 → 群 {gid}")
 
 
 # ============================================================
@@ -604,8 +615,10 @@ async def heal_orphan_ledger() -> Dict[str, Any]:
             session, "sayupapersnapshot", "position_value"
         )
         can_day = can_snap and await _has_column(session, "sayupapersnapshot", "day_pnl")
-        can_broadcast = await _has_table(session, _BROADCAST_TABLE) and await _has_column(
-            session, _BROADCAST_TABLE, "ws_bot_id"
+        can_broadcast = (
+            await _has_table(session, _BROADCAST_TABLE)
+            and await _has_column(session, _BROADCAST_TABLE, "ws_bot_id")
+            and await _has_column(session, _BROADCAST_TABLE, "real_bot_id")
         )
         can_cash = (
             await _has_table(session, "sayupapertrade")
@@ -949,27 +962,84 @@ async def _rewrite_snapshots(
 
 
 async def _fill_empty_broadcast_routing(session: AsyncSession) -> int:
-    """同一群里若有完整 ws_bot_id / bot_self_id，抄给迁移种子留下的空目标。"""
-    rows = (await session.execute(text(f"SELECT id, group_id, bot_self_id, ws_bot_id FROM {_BROADCAST_TABLE}"))).all()
-    donors: Dict[str, Tuple[str, str]] = {}
-    for _tid, gid, self_id, ws_id in rows:
-        g = str(gid or "")
-        self_s = str(self_id or "").strip()
-        ws_s = str(ws_id or "").strip()
-        if g and self_s and ws_s and g not in donors:
-            donors[g] = (self_s, ws_s)
-    filled = 0
-    for tid, gid, self_id, ws_id in rows:
-        self_s = str(self_id or "").strip()
-        ws_s = str(ws_id or "").strip()
-        if self_s and ws_s:
-            continue
-        donor = donors.get(str(gid or ""))
-        if donor is None:
-            continue
+    """补齐迁移种子留下的空 ws_bot_id / bot_self_id / real_bot_id。
+
+    只有同一群、同一平台下存在唯一无歧义的完整路由时才复制；跨群或多 Bot 歧义不猜测，
+    避免把错误路由持久化后失去后续修复机会。
+    """
+    rows = (
         await session.execute(
-            text(f"UPDATE {_BROADCAST_TABLE} SET bot_self_id = :self_id, ws_bot_id = :ws_id WHERE id = :id"),
-            {"self_id": donor[0], "ws_id": donor[1], "id": int(tid)},
+            text(f"SELECT id, bot_id, real_bot_id, group_id, bot_self_id, ws_bot_id FROM {_BROADCAST_TABLE}")
+        )
+    ).all()
+    exact_routes: Dict[Tuple[str, str], set[Tuple[str, str]]] = {}
+    family_routes: Dict[Tuple[str, str], set[Tuple[str, str]]] = {}
+    family_reals: Dict[Tuple[str, str], set[str]] = {}
+    route_reals: Dict[Tuple[str, str, str, str], set[str]] = {}
+    for _tid, bid, real_bid, gid, self_id, ws_id in rows:
+        bid_s = str(bid or "").strip()
+        real_s = str(real_bid or "").strip()
+        family = platform_family(bid_s or real_s)
+        eff_real = real_s or bid_s
+        g = str(gid or "").strip()
+        self_s = str(self_id or "").strip()
+        ws_s = str(ws_id or "").strip()
+        if not (family and g and self_s and ws_s):
+            continue
+        if eff_real:
+            exact_routes.setdefault((eff_real, g), set()).add((self_s, ws_s))
+        family_routes.setdefault((family, g), set()).add((self_s, ws_s))
+        if real_s:
+            family_reals.setdefault((family, g), set()).add(real_s)
+            route_reals.setdefault((family, g, self_s, ws_s), set()).add(real_s)
+
+    filled = 0
+    for tid, bid, real_bid, gid, self_id, ws_id in rows:
+        bid_s = str(bid or "").strip()
+        real_s = str(real_bid or "").strip()
+        family = platform_family(bid_s or real_s)
+        g = str(gid or "").strip()
+        self_s = str(self_id or "").strip()
+        ws_s = str(ws_id or "").strip()
+        if not (family and g):
+            continue
+
+        if self_s and ws_s:
+            if not real_s:
+                rk = (family, g, self_s, ws_s)
+                cand_reals = route_reals[rk] if rk in route_reals else set()
+                if len(cand_reals) == 1:
+                    await session.execute(
+                        text(f"UPDATE {_BROADCAST_TABLE} SET real_bot_id = :real_id WHERE id = :id"),
+                        {"real_id": next(iter(cand_reals)), "id": int(tid)},
+                    )
+                    filled += 1
+            continue
+
+        if real_s:
+            ek = (real_s, g)
+            donors = exact_routes[ek] if ek in exact_routes else set()
+            fill_real = real_s
+        else:
+            fk = (family, g)
+            donors = family_routes[fk] if fk in family_routes else set()
+            reals = family_reals[fk] if fk in family_reals else set()
+            if len(reals) > 1:
+                continue
+            fill_real = next(iter(reals)) if len(reals) == 1 else ""
+
+        if len(donors) != 1:
+            continue
+        donor_self, donor_ws = next(iter(donors))
+        if (self_s and self_s != donor_self) or (ws_s and ws_s != donor_ws):
+            continue
+        new_real = real_s or fill_real
+        await session.execute(
+            text(
+                f"UPDATE {_BROADCAST_TABLE} "
+                "SET bot_self_id = :self_id, ws_bot_id = :ws_id, real_bot_id = :real_id WHERE id = :id"
+            ),
+            {"self_id": donor_self, "ws_id": donor_ws, "real_id": new_real, "id": int(tid)},
         )
         filled += 1
     return filled
