@@ -863,6 +863,19 @@ class PaperTradeRepo:
 
     @classmethod
     @with_session
+    async def list_ascending(
+        cls,
+        session: AsyncSession,
+        account_id: int,
+    ) -> List[SayuPaperTrade]:
+        """画买卖点用：成交时间正序、不截断（limit 会把早期成交切掉）。"""
+        stmt = select(SayuPaperTrade).where(col(SayuPaperTrade.account_id) == account_id)
+        stmt = stmt.order_by(col(SayuPaperTrade.executed_at).asc(), col(SayuPaperTrade.id).asc())
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+    @classmethod
+    @with_session
     async def count_today(
         cls,
         session: AsyncSession,

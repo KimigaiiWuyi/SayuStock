@@ -30,6 +30,7 @@ from SayuStock.stock_cloudmap import render as cloudmap
 from SayuStock.utils.warn_box import Failure
 from SayuStock.render.intraday import prepare_multi_intraday, prepare_single_intraday
 from SayuStock.utils.sparkline import build_sparkline_svg
+from SayuStock.render.extras_ui import Metric
 from SayuStock.render.templates import _ENV
 from SayuStock.render.valuation import prepare_valuation
 from SayuStock.utils.time_range import get_trading_datetimes_bjt
@@ -52,6 +53,7 @@ from SayuStock.utils.my_stock_html import WATCH_INDEXES, watchlist_width, build_
 from SayuStock.stock_info.draw_info import _flow_image_uri
 from SayuStock.stock_stockinfo.data import CloudMapDataResult
 from SayuStock.utils.market.display import DisplayItem
+from SayuStock.utils.trade_kline_svg import TradePoint, build_trade_kline_svg
 from SayuStock.utils.all_weather_html import CSS_WIDTH as WEATHER_WIDTH, _session_tracks, build_all_weather_html
 from SayuStock.stock_ai.forecast_chart import draw_forecast_chart
 from SayuStock.utils.fund_holdings_html import PAGE_W as FUND_WIDTH, FundHoldingRow, build_fund_holdings_html
@@ -61,6 +63,13 @@ from SayuStock.utils.paper_holdings_html import (
     build_paper_holdings_html,
 )
 from SayuStock.utils.market_overview_html import CSS_WIDTH as OVERVIEW_WIDTH, build_market_overview_html
+from SayuStock.utils.papertrade_trades_html import (
+    PAGE_W as TRADES_WIDTH,
+    CHART_H as TRADES_CHART_H,
+    CHART_W as TRADES_CHART_W,
+    TradeRow,
+    build_papertrade_trades_html,
+)
 from SayuStock.utils.market.adapters.eastmoney.parse_value import parse_value_series_payload
 
 
@@ -1144,3 +1153,50 @@ def test_kronos_lazy_torch_and_forecast_cache(monkeypatch: pytest.MonkeyPatch, t
         assert len(got) == 3 and got[0] == got[1] and len(draws) == 2 and len(list(tmp_path.glob("*.png"))) == 2
 
     asyncio.run(_run())
+
+
+def test_papertrade_trade_marks_page_render(require_render_runtime: None) -> None:
+    """单票日 K 买卖点页：真渲染出图，同日同向合并成一个标记，表与提示都在。"""
+    series = _kline_series("示例股份", n=120)
+    bars = series.bars
+    day = [bar.ts.date().isoformat() for bar in bars]
+    trades = [
+        TradePoint(day[6], "10:31", "buy", 11.2, 1000),
+        TradePoint(day[20], "14:02", "sell", 12.4, 1000),
+        TradePoint(day[40], "09:41", "buy", 11.8, 800),
+        TradePoint(day[40], "10:12", "buy", 11.6, 400),
+    ]
+    svg = build_trade_kline_svg(bars, trades, width=TRADES_CHART_W, height=TRADES_CHART_H)
+    assert svg.count("建仓 ") == 2 and svg.count("清仓 ") == 1
+    assert "11.73 × 1,200股 · 2笔" in svg
+    assert svg.count('rx="4"') == 3 and svg.count('stroke-dasharray="3 3"') == 3
+    html = build_papertrade_trades_html(
+        eyebrow="模拟盘买卖点",
+        title="示例盘 · 示例股份",
+        subtitle=f"策略 multi_factor · 成交区间 08-01 → {bars[-1].ts.strftime('%m-%d')} · 日 K 120 根",
+        badge="600001",
+        badge_tone="info",
+        metrics=(
+            Metric("成交笔数", "4", note="买 3 · 卖 1"),
+            Metric("已实现盈亏", "+1,200", "up"),
+            Metric("卖出胜率", "100%", note="1/1"),
+            Metric("当前持仓", "1,200 股", note="成本 11.60"),
+            Metric("区间涨跌", "+6.20%", "up"),
+        ),
+        svg=svg,
+        empty="",
+        chart_caption="淡蓝底为持仓区间 · 细线为 MA5 / MA20 · K 线前复权，标注价格是真实成交价",
+        trade_rows=[
+            TradeRow("08-01 10:31", "买入", "up", "示例股份", "1,000", "11.20", "—", "flat"),
+            TradeRow("08-20 14:02", "卖出", "down", "示例股份", "1,000", "12.40", "+1,200", "up"),
+        ],
+        trades_title="示例股份 全部成交",
+        note="同盘其他有成交的票：示例电子(600002)。发「模拟盘买卖点 <代码>」切换。",
+        failures=[Failure("示例股份(600001)", "东方财富网络异常")],
+        warn_title="⚠ 示例股份(600001) 日 K 获取失败",
+        footer="数据来源：东方财富 | SayuStock 模拟盘买卖点",
+    )
+    assert "trade-chart-panel" in html and "paper-trade-col" in html and "ex-warn-panel" in html
+    assert "legend-dot band" in html and "trade-note" in html and "trade-caption" in html
+    png = asyncio.run(render_html(html, width=TRADES_WIDTH, label="模拟盘买卖点"))
+    _save_evidence("extras", "paper-trades", png, min_w=round(TRADES_WIDTH * 1.5), min_h=600)

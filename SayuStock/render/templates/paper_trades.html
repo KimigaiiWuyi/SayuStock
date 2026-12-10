@@ -1,0 +1,67 @@
+{% extends "extras_base.html" %}
+{% from "extras_macros.html" import heading, metrics %}
+{% block style %}
+.trade-head-panel { margin-top: 14px; }
+.trade-chart-panel { margin-top: 14px; padding: {{ panel_pad }}px; }
+.trade-chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; margin-bottom: 12px; }
+.trade-legend { display: flex; align-items: center; gap: 14px; font-size: 13px; color: {{ MUTED }}; }
+.trade-legend .up { color: {{ UP }}; font-weight: 650; }
+.trade-legend .down { color: {{ DOWN }}; font-weight: 650; }
+.legend-dot { display: inline-block; width: 9px; height: 9px; margin-right: 6px; border-radius: 2px; }
+.legend-dot.band { background: {{ rgba(BLUE, 0.30) }}; border: 1px solid {{ rgba(BLUE, 0.55) }}; }
+.trade-chart { margin-top: 2px; }
+.trade-chart svg { display: block; }
+.trade-caption { margin-top: 12px; font-size: 13px; line-height: 1.5; color: {{ MUTED }}; }
+.trade-note { margin-top: 12px; padding: 10px 14px; font-size: 13px; line-height: 1.55; color: {{ TEXT_SOFT }};
+  background: {{ rgba(SURFACE, 0.70) }}; border: 1px solid {{ GRID }}; border-radius: 8px; overflow-wrap: anywhere; }
+.paper-trade-col { margin-top: 12px; }
+.paper-trade-col .ex-th, .paper-trade-col .ex-tr { grid-template-columns: 92px 52px 1fr 108px 92px 96px; }
+.paper-trade-col .ex-tr { min-height: 44px; }
+{% endblock %}
+{% block content %}
+{{ heading(eyebrow, title, subtitle, badge, badge_tone) }}
+<section class="panel ex-panel trade-head-panel">
+  {{ metrics(metrics_values, "five") }}
+</section>
+{% if warning_lines %}
+<section class="panel ex-warn-panel">
+  <b>{{ warn_title }}</b>
+  {% for line in warning_lines %}<div class="ex-note">{{ line }}</div>{% endfor %}
+</section>
+{% endif %}
+<section class="panel trade-chart-panel">
+  <div class="trade-chart-head">
+    <h2 class="ex-h2">日 K · 买卖点</h2>
+    <div class="trade-legend">
+      <span class="up">△ 建仓</span>
+      <span class="up">▲ 买入</span>
+      <span class="down">▼ 卖出</span>
+      <span class="down">▽ 清仓</span>
+      <span><i class="legend-dot band"></i>持仓区间</span>
+    </div>
+  </div>
+  <div class="trade-chart">
+    {% if svg %}{{ svg | safe }}{% else %}<div class="ex-empty">{{ empty }}</div>{% endif %}
+  </div>
+  <div class="trade-caption">{{ chart_caption }}</div>
+</section>
+{% if trade_rows %}
+<section class="panel ex-panel">
+  <div class="row between"><h2 class="ex-h2">{{ trades_title }}</h2><span class="ex-note">{{ trade_rows | length }} 笔</span></div>
+  <div class="ex-table paper-trade-col">
+    <div class="ex-th"><span>时间</span><span>方向</span><span>标的</span><span class="ex-right">数量（股）</span><span class="ex-right">成交价</span><span class="ex-right">已实现</span></div>
+    {% for row in trade_rows %}
+    <div class="ex-tr{% if loop.index0 is even %} ex-tr-striped{% endif %}">
+      <span class="ex-note">{{ row.when }}</span>
+      <b class="{{ row.tone }}">{{ row.side }}</b>
+      <span class="ex-name">{{ row.name }}</span>
+      <span class="ex-right">{{ row.qty }}</span>
+      <span class="ex-right">{{ row.price }}</span>
+      <span class="ex-right {{ row.pnl_tone }}">{{ row.pnl }}</span>
+    </div>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+{% if note %}<div class="trade-note">{{ note }}</div>{% endif %}
+{% endblock %}

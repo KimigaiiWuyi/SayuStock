@@ -206,6 +206,96 @@ def test_account_scope_read_write_and_grant_isolation(monkeypatch: pytest.Monkey
     asyncio.run(_run())
 
 
+def test_papertrade_watchlist_routes_stock_and_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    """盘名/股票统一解析：精确盘名与整串股票代码压过包含匹配，带股票走买卖点图。"""
+    from types import SimpleNamespace
+
+    from SayuStock.stock_papertrade import commands as pt_commands
+    from SayuStock.utils.market.enums import AssetClass
+    from SayuStock.utils.market.models import SymbolRef
+
+    a1 = SayuPaperAccount(id=1, name=scope.DEFAULT_ACCOUNT_NAME, cash=1e6, enabled=1)
+    a2 = SayuPaperAccount(id=2, name="放量盘", cash=1e6, enabled=1)
+    a3 = SayuPaperAccount(id=3, name="长江电力波段", cash=1e6, enabled=1)
+    accounts = [a1, a2, a3]
+
+    async def _resolve(*, name: str = "", fallback_default: bool = True, **_kw: object) -> SayuPaperAccount | None:
+        if not name:
+            return a1 if fallback_default else None
+        exact = next((a for a in accounts if a.name == name), None)
+        if exact is not None:
+            return exact
+        matches = [a for a in accounts if name in a.name]
+        return matches[0] if len(matches) == 1 else None
+
+    calls: list[tuple[str, int, str | None]] = []
+
+    async def _holdings(account_id: int) -> bytes:
+        calls.append(("holdings", account_id, None))
+        return b"holdings"
+
+    async def _marks(account_id: int, *, stock_code: str | None = None) -> bytes:
+        calls.append(("marks", account_id, stock_code))
+        return b"marks"
+
+    class _Market:
+        async def resolve(self, text: str) -> SymbolRef | None:
+            if text != "长江电力":
+                return None
+            return SymbolRef("600900", "长江电力", AssetClass.EQUITY, "SSE", "1.600900")
+
+    sent: list[object] = []
+
+    class _Bot:
+        async def send(self, payload: object) -> list[str] | None:
+            sent.append(payload)
+            return None
+
+    async def _no_rows(account_id: int, *, limit: int = 20) -> list[object]:
+        return []
+
+    monkeypatch.setattr(pt_commands._scope, "resolve_account", _resolve)
+    monkeypatch.setattr(pt_commands, "build_holdings_snapshot_image", _holdings)
+    monkeypatch.setattr(pt_commands, "draw_papertrade_trades", _marks)
+    monkeypatch.setattr(pt_commands, "get_market", lambda: _Market())
+    monkeypatch.setattr(pt_commands._db.PaperTradeRepo, "list_by_account", _no_rows)
+
+    async def _run() -> None:
+        for text in (
+            "",
+            "放量盘",
+            "放量",
+            "电力波段",
+            "长江电力",
+            "放量盘 长江电力",
+            "不存在的票",
+            "放量盘 不存在的票",
+        ):
+            await pt_commands.send_holdings(_Bot(), SimpleNamespace(text=text))
+        await pt_commands.send_trade_marks(_Bot(), SimpleNamespace(text=""))
+        for text in ("", "放量盘", "放量盘 长江电力"):
+            await pt_commands.send_records(_Bot(), SimpleNamespace(text=text))
+
+    asyncio.run(_run())
+    assert calls == [
+        ("holdings", 1, None),
+        ("holdings", 2, None),
+        ("holdings", 2, None),
+        ("holdings", 3, None),
+        ("marks", 1, "600900"),
+        ("marks", 2, "600900"),
+        ("marks", 1, None),
+        ("marks", 2, "600900"),
+    ]
+    assert sent[:6] == [b"holdings", b"holdings", b"holdings", b"holdings", b"marks", b"marks"]
+    assert isinstance(sent[6], str) and "不存在名为「不存在的票」的模拟盘" in sent[6]
+    assert isinstance(sent[7], str) and "没有找到股票" in sent[7]
+    assert sent[8] == b"marks"
+    assert isinstance(sent[9], str) and "模拟盘记录 <盘名> [股票]" in sent[9]
+    assert isinstance(sent[10], str) and "暂无交易记录" in sent[10]
+    assert sent[11] == b"marks"
+
+
 def test_broadcast_event_routing_and_resilient_fanout(monkeypatch: pytest.MonkeyPatch) -> None:
     """播报 Event 保留群与平台路由字段、构造 Bot 前补齐身份、隔离前台轮次，单群失败不阻塞其他群。"""
     from gsuid_core.bot import Bot, _Bot

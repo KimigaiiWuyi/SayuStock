@@ -135,6 +135,12 @@ ai_entity(KnowledgeBase(id=…, content=PAPERTRADE_GUIDE.md, …))
 - 完整账本：`模拟盘查看` / `模拟盘记录` 或 JSON 工具。
 - 命令挂 `sv_papertrade_watchlist`（pm=6）；省略盘名 = 默认盘。
 
+### 模拟盘买卖点 / 模拟盘成交（命令）
+
+- **`模拟盘买卖点`** / **`模拟盘成交`**（`send_trade_marks`）：单票日 K + 四态买卖点标注图；
+  省略股票 = 该盘最近成交的票；`模拟盘自选 <股票>` 与 `模拟盘记录 <盘名> <股票>` 也落到同一张图。
+- **渲染**：`render.draw_papertrade_trades` → `utils/papertrade_trades_html.py` + `utils/trade_kline_svg.py`。
+
 ## 5.8 加工具 checklist
 
 1. 选文件：`stock_ai_func`（通用）或 `papertrade/ai_tools`（模拟盘）。  

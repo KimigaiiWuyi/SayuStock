@@ -125,6 +125,7 @@ def build_paper_holdings_html(
     failures: Sequence[Failure] = (),
     warn_title: str = "",
     title_num: str | None = None,
+    tip: str = "",
 ) -> str:
     position_value = sum(row.market_value for row in holdings)
     equity = cash + position_value
@@ -160,6 +161,8 @@ def build_paper_holdings_html(
     providers = [item.provider for item in index_items if item.provider]
     providers.extend(provider for row in holdings for provider in (row.provider, row.spark_provider) if provider)
     source = source_footer(*providers, note="模拟盘持仓") if providers else "数据来源：未标注 | SayuStock · 模拟盘持仓"
+    if tip:
+        source += f" · {tip}"
     return render_template(
         "paper_holdings.html",
         width=PAPER_HOLDINGS_WIDTH,

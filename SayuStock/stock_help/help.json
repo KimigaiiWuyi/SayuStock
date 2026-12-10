@@ -324,8 +324,16 @@
     "data": [
       {
         "name": "模拟盘自选",
-        "desc": "查看模拟盘持仓简图（今日涨跌/持仓收益/分时）；省略盘名则默认盘",
+        "desc": "查看模拟盘持仓简图（今日涨跌/持仓收益/分时）；省略盘名则默认盘；带股票则出该票日 K 买卖点图",
         "eg": "模拟盘自选",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "模拟盘买卖点",
+        "desc": "单票日 K + 四态买卖点标注图；省略股票为该盘最近成交的票",
+        "eg": "模拟盘买卖点 长江电力",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false

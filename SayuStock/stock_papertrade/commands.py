@@ -18,23 +18,28 @@
 | ``模拟盘策略 <盘名> <策略id>`` | 管理员 | 切换策略 |
 | ``模拟盘推送添加/删除 <盘名>`` | 管理员 | 本群订阅/退订该盘的成交播报 |
 | ``模拟盘推送列表`` | 所有人 | 本群订阅了哪些盘 |
-| ``模拟盘自选/持仓 [盘名]`` | 所有人 | 持仓简图；省略盘名=默认盘 |
-| ``模拟盘查看/收益/记录 <盘名>`` | 所有人 | 查询（必须带盘名） |
+| ``模拟盘自选/持仓 [盘名] [股票]`` | 所有人 | 不带股票=持仓简图；带股票=该票日 K 买卖点 |
+| ``模拟盘买卖点/成交 [盘名/股票]`` | 所有人 | 同「模拟盘自选 <股票>」；省略股票=该盘最近成交的票 |
+| ``模拟盘查看/收益 <盘名>`` | 所有人 | 查询（必须带盘名） |
+| ``模拟盘记录 <盘名> [股票]`` | 所有人 | 不带股票=最近 20 笔流水；带股票=该票日 K 买卖点 |
 | ``模拟盘排行`` | 管理员 | 跨盘收益排行 |
 | ``模拟盘查询 <盘名>`` | 管理员 | 单盘明细 |
 """
 
 import asyncio
 import datetime as _dt
+from dataclasses import dataclass
 
 from gsuid_core.bot import Bot
 from gsuid_core.models import Event
 
 from . import db as _db, strategies as _strat, cross_group as _cross, account_scope as _scope
 from .sv import sv_papertrade, sv_papertrade_watchlist
-from .render import draw_leaderboard, draw_account_view, build_holdings_snapshot_image
+from .render import draw_leaderboard, draw_account_view, draw_papertrade_trades, build_holdings_snapshot_image
 from .permissions import check_admin
+from ..utils.market import get_market
 from .trading_calendar import is_trading_time, is_a_share_trading_day
+from ..utils.market.models import SymbolRef
 from ..utils.database.papertrade_models import DEFAULT_ACCOUNT_NAME, SayuPaperAccount
 
 _DECISION_KICK_SEM = asyncio.Semaphore(2)
@@ -64,15 +69,6 @@ async def _require_named_account(bot: Bot, raw_name: str, usage: str) -> SayuPap
         await bot.send(usage)
         return None
     return await _resolve_or_complain(bot, name)
-
-
-async def _resolve_query_account(bot: Bot, raw_name: str) -> SayuPaperAccount | None:
-    """只读查询：空盘名回落默认盘；写了名字则精确/包含匹配。"""
-    acc = await _scope.resolve_account(name=raw_name, fallback_default=True)
-    if acc is None:
-        await bot.send(_scope.not_opened_message(name=raw_name))
-        return None
-    return acc
 
 
 async def _subscribe_current_group(ev: Event, account_id: int) -> None:
@@ -801,35 +797,126 @@ async def send_view(bot: Bot, ev: Event) -> list[str] | None:
     await bot.send(await draw_account_view(acc.id or 0))
 
 
+@dataclass(frozen=True, slots=True)
+class _TradeTarget:
+    account: SayuPaperAccount
+    ref: SymbolRef | None
+
+
+async def _resolve_trade_target(raw: str) -> _TradeTarget | str:
+    """「[盘名] [股票]」统一解析；返回目标，或一条直接发给用户的提示文案。
+
+    盘名优先沿用旧版只读解析；仅当整串恰好等于股票代码/全称时压过「包含匹配」
+    （例如「长江电力」不再误中「长江电力波段」这个盘）。
+    """
+    text = _scope.normalize_account_name(raw)
+    if not text:
+        account = await _scope.resolve_account(fallback_default=True)
+        if account is None:
+            return _scope.not_opened_message()
+        return _TradeTarget(account, None)
+    head, _, tail = text.partition(" ")
+    tail = tail.strip()
+    if tail:
+        account = await _scope.resolve_account(name=head, fallback_default=False)
+        if account is None:
+            return _scope.not_opened_message(name=text)
+        ref = await get_market().resolve(tail)
+        if ref is None:
+            return f"❎ 没有找到股票「{tail}」，试试 6 位代码"
+        return _TradeTarget(account, ref)
+    account = await _scope.resolve_account(name=text, fallback_default=False)
+    if account is not None and account.name == text:
+        return _TradeTarget(account, None)
+    ref = await get_market().resolve(text)
+    if account is not None and (ref is None or text not in (ref.code, ref.name)):
+        return _TradeTarget(account, None)
+    if ref is None:
+        return _scope.not_opened_message(name=text)
+    default = await _scope.resolve_account(fallback_default=True)
+    if default is None:
+        return _scope.not_opened_message()
+    return _TradeTarget(default, ref)
+
+
+async def _send_marks_image(bot: Bot, account: SayuPaperAccount, stock_code: str | None) -> None:
+    """买卖点图统一出口：三个命令共用，差异只在 stock_code 是否为空。"""
+    await bot.send(await draw_papertrade_trades(account.id or 0, stock_code=stock_code))
+
+
 @sv_papertrade_watchlist.on_fullmatch(("模拟盘自选", "模拟盘持仓"), block=True)
 @sv_papertrade_watchlist.on_prefix(
     ("模拟盘自选", "模拟盘持仓"),
     block=True,
-    to_ai="""查看 AI 模拟盘当前持仓的卡片图（类似「我的自选」，含分时折线与图例）。
+    to_ai="""查看 AI 模拟盘：不带股票出持仓卡片图，带股票出该票的日K买卖点图（同「模拟盘买卖点」）。
 
-    当用户问「模拟盘自选」「模拟盘持仓」「模拟盘持仓图」「你持仓怎么样发张图」「仓位图」时调用。
-    图上含：账户摘要（现金/总资产/浮盈/仓位环）、每只持仓的数量/成本/现价、
-    **今日涨跌**、**持仓收益率**、当日分时。
+    当用户问「模拟盘自选」「模拟盘持仓」「模拟盘持仓图」「你持仓怎么样发张图」「仓位图」时调用；
+    当用户问「模拟盘买卖点」「某只票买在哪卖在哪」时也用它并带上股票。
 
-    省略盘名（直接发「模拟盘自选」）或写「默认」= 默认模拟盘。
+    两种形态：
+    - 不带股票：账户摘要（现金/总资产/浮盈/仓位环）+ 每只持仓的数量/成本/现价、
+      **今日涨跌**、**持仓收益率**、当日分时。
+    - 带股票：该票日K + 四态标注（△建仓 / ▲买入 / ▼卖出 / ▽清仓），每个标注写
+      行为、发生时间与「均价×股数」（同日同向合并记笔数）并用虚线引到 K 线；
+      淡蓝底为持仓区间，下方是该票全部成交流水表。
 
-    ⚠️ 这是**简化版**：不含交易流水、决策日志、候选池；完整账本请用
-    papertrade_account_query / papertrade_position_list / papertrade_trade_list，
-    或命令「模拟盘查看」「模拟盘记录」。
+    写法：
+    - 「模拟盘自选」= 默认盘的持仓图
+    - 「模拟盘自选 长江电力」= 默认盘里这只票的买卖点
+    - 「模拟盘自选 放量盘」= 该盘持仓图
+    - 「模拟盘自选 放量盘 长江电力」= 该盘这只票的买卖点
+
+    盘名优先解析：第一个词能对上盘名就当盘名，否则整串当股票。
 
     Args:
-        text: 盘名，可省略；省略或「默认」= 默认模拟盘
+        text: 可省略。`[盘名] [股票代码或名称]`
     """,
 )
 async def send_holdings(bot: Bot, ev: Event) -> list[str] | None:
-    """用户命令：模拟盘自选 / 模拟盘持仓 → HTML 持仓简图（无需 agent）。"""
+    """用户命令：模拟盘自选 / 持仓 → 带股票时出该票买卖点图。"""
     from gsuid_core.logger import logger
 
     logger.info("[SayuStock] 开始执行[模拟盘自选/模拟盘持仓]")
-    acc = await _resolve_query_account(bot, ev.text or "")
-    if acc is None:
-        return None
-    await bot.send(await build_holdings_snapshot_image(acc.id or 0))
+    target = await _resolve_trade_target(ev.text or "")
+    if isinstance(target, str):
+        return await bot.send(target)
+    if target.ref is None:
+        return await bot.send(await build_holdings_snapshot_image(target.account.id or 0))
+    await _send_marks_image(bot, target.account, target.ref.code)
+
+
+@sv_papertrade_watchlist.on_fullmatch(("模拟盘买卖点", "模拟盘成交"), block=True)
+@sv_papertrade_watchlist.on_prefix(
+    ("模拟盘买卖点", "模拟盘成交"),
+    block=True,
+    to_ai="""出模拟盘某只标的的日 K 买卖点图（一笔图只画一只票）。
+
+    当用户问「模拟盘买卖点」「模拟盘买在哪、卖在哪」
+    「这笔交易踩点准不准」时调用。
+
+    图上：日 K 蜡烛 + 四态标注（△建仓 / ▲买入 / ▼卖出 / ▽清仓），每个标注写行为、
+    发生时间和「均价×股数」（同日同向合并记笔数），虚线引到当日蜡烛的上下沿；
+    淡蓝底为持仓区间；下方是该票全部成交流水表。
+    日 K 若为前复权，标注的真实成交价可能不落在蜡烛内，属正常。
+
+    参数：
+    - 省略 → 该盘最近成交的那只票
+    - 股票代码/名称 → 指定标的
+    - 盘名 → 该盘最近成交的票；「盘名 股票」两者都指定
+
+    Args:
+        text: 可省略。盘名和/或股票代码/名称；盘名优先解析
+    """,
+)
+async def send_trade_marks(bot: Bot, ev: Event) -> list[str] | None:
+    """用户命令：模拟盘买卖点 → 与「模拟盘自选 <股票>」同一张图。"""
+    from gsuid_core.logger import logger
+
+    logger.info("[SayuStock] 开始执行[模拟盘买卖点]")
+    target = await _resolve_trade_target(ev.text or "")
+    if isinstance(target, str):
+        return await bot.send(target)
+    await _send_marks_image(bot, target.account, target.ref.code if target.ref else None)
 
 
 # 周期 → 起始时间的映射。ytd 单独走 since_calc（= 今年 1/1 至今，不是 now-365d，
@@ -893,12 +980,20 @@ async def send_pnl(bot: Bot, ev: Event) -> list[str] | None:
 @sv_papertrade.on_fullmatch(("模拟盘记录",))
 @sv_papertrade.on_prefix(
     ("模拟盘记录",),
-    to_ai="查模拟盘最近 20 笔交易流水。Args: text = 盘名（必填）",
+    to_ai=(
+        "查模拟盘最近 20 笔交易流水；带股票时改出该票日 K 买卖点图（同「模拟盘买卖点」）。"
+        "Args: text = 盘名 [股票代码或名称]；只写股票 = 默认盘该票"
+    ),
 )
 async def send_records(bot: Bot, ev: Event) -> list[str] | None:
-    acc = await _require_named_account(bot, ev.text, "⚠️ 用法：模拟盘记录 <盘名>")
-    if acc is None:
-        return None
+    if not _scope.normalize_account_name(ev.text):
+        return await bot.send("⚠️ 用法：模拟盘记录 <盘名> [股票]")
+    target = await _resolve_trade_target(ev.text)
+    if isinstance(target, str):
+        return await bot.send(target)
+    if target.ref is not None:
+        return await _send_marks_image(bot, target.account, target.ref.code)
+    acc = target.account
     rows = await _db.PaperTradeRepo.list_by_account(acc.id or 0, limit=20)
     if not rows:
         return await bot.send(f"ℹ️ 模拟盘「{acc.name}」暂无交易记录")

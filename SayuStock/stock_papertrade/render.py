@@ -1,11 +1,11 @@
-"""模拟盘账户、持仓简图和收益排行的 Takumi 出图入口。"""
+"""模拟盘账户、持仓简图、买卖点和收益排行的 Takumi 出图入口。"""
 
 from __future__ import annotations
 
 import asyncio
 from math import isfinite
 from typing import Literal
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from dataclasses import dataclass
 from collections.abc import Mapping, Sequence
 
@@ -21,7 +21,9 @@ from ..utils.sparkline import sparkline_from_series
 from ..render.extras_ui import Tone, Metric, direction
 from ..render.templates import render_template
 from ..utils.index_quotes import quote_index_items
-from ..utils.market.display import market_error_text
+from ..utils.market.enums import KlinePeriod
+from ..utils.market.display import source_footer, market_error_text
+from ..utils.trade_kline_svg import TradePoint, build_trade_kline_svg
 from ..utils.paper_holdings_html import (
     SPARK_H,
     SPARK_W,
@@ -30,6 +32,13 @@ from ..utils.paper_holdings_html import (
     HoldingBarRow,
     format_holding_price,
     build_paper_holdings_html,
+)
+from ..utils.papertrade_trades_html import (
+    PAGE_W,
+    CHART_H,
+    CHART_W,
+    TradeRow,
+    build_papertrade_trades_html,
 )
 from ..utils.database.papertrade_models import (
     SayuPaperTrade,
@@ -339,6 +348,7 @@ async def build_holdings_snapshot_image(account_id: int) -> bytes | str:
         sparklines=sparks,
         failures=failures,
         warn_title=f"{len(failures)}/{len(rows)} 只持仓今日行情获取失败",
+        tip="个股买卖点：模拟盘自选 <股票>",
     )
     return await _render_page(html, width=PAPER_HOLDINGS_WIDTH, label="模拟盘自选")
 
@@ -371,3 +381,266 @@ async def draw_leaderboard() -> bytes | str:
         "paper_leaderboard.html", width=PAPER_WIDTH, rows=rows, footer="SayuStock · 模拟盘每日净值快照"
     )
     return await _render_page(html, width=PAPER_WIDTH, label="模拟盘排行", image_format="jpeg")
+
+
+# ============================================================
+# 买卖点图：单票日 K + 成交标注
+# ============================================================
+_WINDOW_LEAD_DAYS = 60  # 首笔成交前留约 40 个交易日
+_MIN_WINDOW_DAYS = 180  # 至少约半年（~120 根日 K）
+_CLEARED_TAIL_DAYS = 20  # 清仓后再看 2~3 周走势
+_CHART_FAIL = "日 K 获取失败"
+
+
+@dataclass(frozen=True, slots=True)
+class _TradeStock:
+    code: str
+    name: str
+    query: str
+    qty: int
+    avg_cost: float
+    trades: tuple[SayuPaperTrade, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _KlineChart:
+    svg: str = ""
+    provider: str | None = None
+    first_close: float = 0.0
+    last_close: float = 0.0
+    bars: int = 0
+    failure: Failure | None = None
+    adjusted: bool = False
+    last_bar: str = ""
+    late: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _TradeStats:
+    count: int
+    buys: int
+    sells: int
+    realized: float
+    wins: int
+
+
+def _trade_stats(rows: Sequence[SayuPaperTrade]) -> _TradeStats:
+    buys = sum(1 for trade in rows if trade.side == "buy")
+    sells = len(rows) - buys
+    return _TradeStats(
+        count=len(rows),
+        buys=buys,
+        sells=sells,
+        realized=sum(float(trade.realized_pnl) for trade in rows if trade.side == "sell"),
+        wins=sum(1 for trade in rows if trade.side == "sell" and float(trade.realized_pnl) > 0),
+    )
+
+
+def _other_stock_labels(others: Sequence[str], grouped: Mapping[str, list[SayuPaperTrade]]) -> list[str]:
+    """同盘其他有成交的票的标签列表：note 与 AI 文字共用同一口径。"""
+    return [f"{grouped[code][-1].stock_name or code}({code})" for code in others]
+
+
+def _money(value: float) -> str:
+    return f"{value:+,.0f}" if value else "0"
+
+
+def _trade_points(trades: Sequence[SayuPaperTrade]) -> list[TradePoint]:
+    return [
+        TradePoint(
+            trade.executed_at.date().isoformat(),
+            trade.executed_at.strftime("%H:%M"),
+            trade.side,
+            float(trade.price),
+            int(trade.qty),
+        )
+        for trade in trades
+    ]
+
+
+def _stock_order(positions: Sequence[SayuPaperPosition], grouped: Mapping[str, list[SayuPaperTrade]]) -> list[str]:
+    held = [position.stock_code for position in positions if position.stock_code in grouped]
+    seen = set(held)
+    rest = sorted(
+        (code for code in grouped if code not in seen),
+        key=lambda code: grouped[code][-1].executed_at,
+        reverse=True,
+    )
+    return [*held, *rest]
+
+
+async def _stock_chart(stock: _TradeStock) -> _KlineChart:
+    points = _trade_points(stock.trades)
+    today = date.today()
+    first = date.fromisoformat(points[0].at_day)
+    last = date.fromisoformat(points[-1].at_day)
+    # 已清仓的票画到最后一笔之后几周收尾，别留几个月的空白尾巴
+    end = today if stock.qty > 0 else min(today, last + timedelta(days=_CLEARED_TAIL_DAYS))
+    start = min(first - timedelta(days=_WINDOW_LEAD_DAYS), end - timedelta(days=_MIN_WINDOW_DAYS))
+    series = await get_market().kline(stock.query, KlinePeriod.D1, start=start, end=end)
+    if is_market_error(series):
+        reason = market_error_text(series)
+        return _KlineChart(failure=Failure(label=f"{stock.name}({stock.code})", reason=reason))
+    bars = series.bars
+    svg = build_trade_kline_svg(bars, points, width=CHART_W, height=CHART_H)
+    last_day = bars[-1].ts.date()
+    late = sum(1 for trade in stock.trades if trade.executed_at.date() > last_day)
+    return _KlineChart(
+        svg=svg,
+        provider=series.provider,
+        first_close=bars[0].close,
+        last_close=bars[-1].close,
+        bars=len(bars),
+        adjusted=series.adjusted,
+        last_bar=last_day.strftime("%m-%d"),
+        late=late,
+    )
+
+
+def _trade_rows(trades: Sequence[SayuPaperTrade]) -> list[TradeRow]:
+    rows: list[TradeRow] = []
+    for trade in reversed(trades):
+        buy = trade.side == "buy"
+        pnl = float(trade.realized_pnl)
+        rows.append(
+            TradeRow(
+                when=trade.executed_at.strftime("%m-%d %H:%M"),
+                side="买入" if buy else "卖出",
+                tone="up" if buy else "down",
+                name=trade.stock_name or trade.stock_code,
+                qty=f"{int(trade.qty):,}",
+                price=f"{float(trade.price):.2f}",
+                pnl="—" if buy else _money(pnl),
+                pnl_tone="flat" if buy else direction(pnl),
+            )
+        )
+    return rows
+
+
+def _trades_ai_text(
+    account: SayuPaperAccount,
+    stock: _TradeStock,
+    rows: Sequence[SayuPaperTrade],
+    chart: _KlineChart,
+    stats: _TradeStats,
+    others: Sequence[str],
+    grouped: Mapping[str, list[SayuPaperTrade]],
+) -> str:
+    state = f"持仓 {stock.qty:,} 股 成本 {stock.avg_cost:.2f}" if stock.qty else "已清仓"
+    lines = [
+        f"【模拟盘买卖点】{account.name} · {stock.name}({stock.code}) {state}"
+        f" 成交 {stats.count} 笔（买 {stats.buys} 卖 {stats.sells}） 已实现 {stats.realized:+,.0f}",
+    ]
+    for trade in rows:
+        lines.append(
+            f"  {trade.executed_at:%m-%d %H:%M} {'买' if trade.side == 'buy' else '卖'}"
+            f" {int(trade.qty)}股 @{float(trade.price):.2f}"
+            f"{f' 实现 {float(trade.realized_pnl):+,.0f}' if trade.side == 'sell' else ''}"
+        )
+    if chart.failure is not None:
+        lines.append(f"{_CHART_FAIL}：{chart.failure.reason}")
+    elif chart.bars:
+        adjust_text = "前复权" if chart.adjusted else "不复权"
+        lines.append(f"日 K {chart.bars} 根（{adjust_text}），区间 {chart.first_close:.2f} → {chart.last_close:.2f}")
+    if chart.late:
+        lines.append(f"{chart.late} 笔成交晚于最新 K 线 {chart.last_bar}，图上未标出")
+    if others:
+        lines.append("同盘其他有成交的票：" + "、".join(_other_stock_labels(others, grouped)))
+    return "\n".join(lines)
+
+
+async def draw_papertrade_trades(account_id: int, *, stock_code: str | None = None) -> bytes | str:
+    """单票「日 K + 买卖点」图；未指定标的时看最近成交的那只。"""
+    acc = await db.PaperAccountRepo.get_by_id(account_id)
+    if not acc:
+        from . import account_scope as _scope
+
+        return _scope.not_opened_message()
+
+    positions = await db.PaperPositionRepo.list_by_account(account_id)
+    trades = await db.PaperTradeRepo.list_ascending(account_id)
+    if not trades:
+        return f"ℹ️ 模拟盘「{acc.name}」暂无成交记录，买卖点图需要至少一笔成交"
+
+    grouped: dict[str, list[SayuPaperTrade]] = {}
+    for trade in trades:
+        grouped.setdefault(trade.stock_code, []).append(trade)
+    order = _stock_order(positions, grouped)
+    target = stock_code or trades[-1].stock_code
+    if target not in grouped:
+        return f"ℹ️ 模拟盘「{acc.name}」没有 {target} 的成交记录"
+
+    held = {position.stock_code: position for position in positions}
+    rows = grouped[target]
+    position = held.get(target)
+    stock = _TradeStock(
+        code=target,
+        name=(position.stock_name if position else "") or rows[-1].stock_name or target,
+        query=(position.secid if position else "") or rows[-1].secid or target,
+        qty=int(position.qty) if position else 0,
+        avg_cost=float(position.avg_cost) if position else 0.0,
+        trades=tuple(rows),
+    )
+    chart = await _stock_chart(stock)
+    failures = [chart.failure] if chart.failure is not None else []
+    warn_title = f"⚠ {stock.name}({stock.code}) 日 K 获取失败" if chart.failure is not None else ""
+    if chart.late:
+        failures.append(
+            Failure(
+                label=f"{stock.name}({stock.code})",
+                reason=f"{chart.late} 笔成交晚于最新 K 线 {chart.last_bar}",
+            )
+        )
+        if not warn_title:
+            warn_title = f"⚠ {stock.name}({stock.code}) K 线未更新到最新成交"
+
+    stats = _trade_stats(rows)
+    win_rate = stats.wins / stats.sells * 100.0 if stats.sells else 0.0
+    move = (chart.last_close - chart.first_close) / chart.first_close * 100.0 if chart.first_close else None
+    period = f"{rows[0].executed_at:%m-%d} → {rows[-1].executed_at:%m-%d}"
+    metrics = (
+        Metric("成交笔数", f"{stats.count}", note=f"买 {stats.buys} · 卖 {stats.sells}"),
+        Metric("已实现盈亏", _money(stats.realized), direction(stats.realized)),
+        Metric("卖出胜率", f"{win_rate:.0f}%", note=f"{stats.wins}/{stats.sells}" if stats.sells else "无卖出"),
+        Metric(
+            "当前持仓",
+            f"{stock.qty:,} 股" if stock.qty else "已清仓",
+            note=f"成本 {stock.avg_cost:.2f}" if stock.qty else "",
+        ),
+        Metric("区间涨跌", f"{move:+.2f}%" if move is not None else "—", direction(move)),
+    )
+    others = [code for code in order if code != target]
+    note = ""
+    if others:
+        labels = _other_stock_labels(others, grouped)
+        listed = "、".join(labels[:6])
+        tail = f" 等 {len(others)} 只" if len(others) > 6 else ""
+        note = f"同盘其他有成交的票：{listed}{tail}。发「模拟盘买卖点 <代码>」切换。"
+
+    _ai_return_page(
+        _trades_ai_text(acc, stock, rows, chart, stats, others, grouped),
+        "模拟盘买卖点",
+    )
+    html = build_papertrade_trades_html(
+        eyebrow="模拟盘买卖点",
+        title=f"{acc.name} · {stock.name}",
+        subtitle=f"策略 {acc.strategy_id} · 成交区间 {period} · 日 K {chart.bars} 根",
+        badge=stock.code,
+        badge_tone="info",
+        metrics=metrics,
+        svg=chart.svg,
+        empty=f"{_CHART_FAIL}，本条只给出成交记录",
+        chart_caption=(
+            "框内：行为 · 时间 · 均价×股数（同日同向合并）· 淡蓝底为持仓区间 · "
+            + ("K 线前复权，标注价是真实成交价" if chart.adjusted else "K 线不复权，标注价是真实成交价")
+        ),
+        trade_rows=_trade_rows(rows),
+        trades_title=f"{stock.name} 全部成交",
+        note=note,
+        failures=failures,
+        warn_title=warn_title,
+        footer=source_footer(chart.provider, note="模拟盘买卖点")
+        if chart.provider
+        else "数据来源：未标注 | SayuStock 模拟盘买卖点",
+    )
+    return await _render_page(html, width=PAGE_W, label="模拟盘买卖点")

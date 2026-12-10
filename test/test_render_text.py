@@ -21,6 +21,7 @@ from SayuStock.utils.market.models import (
     IntradayPoint,
     IntradaySeries,
 )
+from SayuStock.utils.trade_kline_svg import TradePoint, place_marks, holding_spans, build_trade_kline_svg
 from SayuStock.utils.market.convert.dataframe import kline_to_df
 
 CHARTED_LABELS = (
@@ -238,6 +239,81 @@ def test_single_stock_text_one_day() -> None:
     zero_ext = replace(us_q, ext_change_pct=-0.001, ext_change_amount=-0.0001)
     zero_txt = rt.single_stock_text(IntradaySeries(us_sym, us_series.points, zero_ext))
     assert "夜盘: 136.8 (0.00%, 0)" in zero_txt and "+0" not in zero_txt and "-0)" not in zero_txt
+
+
+def test_trade_kline_svg_places_fills_on_daily_bars(series: KlineSeries) -> None:
+    """买卖点贴 bar 沿：同日同向合并、四态行为、窗口外成交只不画但照算持仓、持仓区间取闭区间。"""
+    bars = series.bars[-30:]
+    first = bars[4].ts.date().isoformat()
+    last = bars[18].ts.date().isoformat()
+    trades = [
+        TradePoint(first, "09:30", "buy", 12.0, 1000),
+        TradePoint(first, "10:05", "buy", 11.9, 500),
+        TradePoint(last, "14:02", "sell", 13.5, 2000),
+        TradePoint("1990-01-01", "09:30", "buy", 1.0, 500),
+    ]
+    marks = place_marks(bars, trades)
+    assert [(mark.index, mark.side, mark.action, mark.count, mark.qty) for mark in marks] == [
+        (4, "buy", "买入", 2, 1500),
+        (18, "sell", "清仓", 1, 2000),
+    ]
+    assert marks[0].price == pytest.approx((12.0 * 1000 + 11.9 * 500) / 1500, abs=1e-6)
+    assert marks[0].at.endswith("09:30") and marks[1].at.endswith("14:02")
+    assert holding_spans(bars, trades) == [(0, 18)]
+
+    svg = build_trade_kline_svg(bars, trades, width=1034.0, height=560.0)
+    assert svg.startswith("<svg") and svg.endswith("</svg>")
+    assert "买入 " in svg and "清仓 " in svg and "建仓 " not in svg and "卖出 " not in svg
+    assert "11.97 × 1,500股 · 2笔" in svg and "13.50 × 2,000股" in svg
+    assert "1990" not in svg and bars[-1].ts.strftime("%m-%d") in svg
+    assert svg.count('rx="4"') == 2 and svg.count('stroke-dasharray="3 3"') == 2
+
+    # 买框在三角之下、卖框在三角之上：引线起点是锚点（三角底边），终点贴框
+    pairs = re.findall(
+        r'<line x1="([\d.]+)" y1="([\d.]+)"[^>]*stroke-dasharray="3 3"[^>]*/>'
+        r'<rect x="[\d.]+" y="([\d.]+)"[^>]*height="([\d.]+)"',
+        svg,
+    )
+    assert len(pairs) == 2
+    buy_anchor_y, buy_box_y = float(pairs[0][1]), float(pairs[0][2])
+    sell_anchor_y, sell_box_y, sell_box_h = float(pairs[1][1]), float(pairs[1][2]), float(pairs[1][3])
+    assert buy_box_y >= buy_anchor_y - 1.0
+    assert sell_box_y + sell_box_h <= sell_anchor_y + 1.0
+
+    assert build_trade_kline_svg((), trades) == ""
+    assert build_trade_kline_svg(bars, trades, width=40.0) == ""
+
+
+def test_trade_kline_svg_marks_add_and_reduce() -> None:
+    """加仓/减仓与建仓/清仓分开：持仓中途的买叫买入、卖叫卖出。"""
+    bars = [
+        Bar(
+            ts=datetime(2026, 9, 1 + i),
+            open=10.0,
+            high=10.8,
+            low=9.8,
+            close=10.4,
+            volume=1e5,
+            amount=None,
+            amplitude=None,
+            change_pct=None,
+            change_amount=None,
+            turnover_rate=None,
+        )
+        for i in range(10)
+    ]
+    trades = [
+        TradePoint(bars[1].ts.date().isoformat(), "09:30", "buy", 10.0, 1000),
+        TradePoint(bars[3].ts.date().isoformat(), "10:10", "buy", 10.2, 500),
+        TradePoint(bars[5].ts.date().isoformat(), "13:30", "sell", 10.6, 300),
+        TradePoint(bars[7].ts.date().isoformat(), "14:50", "sell", 10.9, 1200),
+    ]
+    assert [(mark.action, mark.side, mark.index) for mark in place_marks(bars, trades)] == [
+        ("建仓", "buy", 1),
+        ("买入", "buy", 3),
+        ("卖出", "sell", 5),
+        ("清仓", "sell", 7),
+    ]
 
 
 def test_single_stock_text_five_day() -> None:
