@@ -977,9 +977,9 @@ async def send_pnl(bot: Bot, ev: Event) -> list[str] | None:
     )
 
 
-@sv_papertrade.on_fullmatch(("模拟盘记录",))
-@sv_papertrade.on_prefix(
-    ("模拟盘记录",),
+@sv_papertrade_watchlist.on_fullmatch(("模拟盘记录", "模拟盘复盘"))
+@sv_papertrade_watchlist.on_prefix(
+    ("模拟盘记录", "模拟盘复盘"),
     to_ai=(
         "查模拟盘最近 20 笔交易流水；带股票时改出该票日 K 买卖点图（同「模拟盘买卖点」）。"
         "Args: text = 盘名 [股票代码或名称]；只写股票 = 默认盘该票"
