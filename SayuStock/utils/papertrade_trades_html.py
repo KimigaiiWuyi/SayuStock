@@ -45,6 +45,7 @@ def build_papertrade_trades_html(
     failures: Sequence[Failure] = (),
     warn_title: str = "",
     footer: str,
+    period_rows: Sequence[PeriodRow] = (),
 ) -> str:
     lines = [f"{item.label}：{item.reason}" for item in failures]
     return render_template(
@@ -66,4 +67,19 @@ def build_papertrade_trades_html(
         warn_title=warn_title,
         warning_lines=lines,
         footer=footer,
+        period_rows=period_rows,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class PeriodRow:
+    span: str
+    state: str
+    prices: str
+    move: str
+    move_tone: str
+    cost: str
+    pnl: str
+    pnl_tone: str
+    ret: str
+    ret_tone: str

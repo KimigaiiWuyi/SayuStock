@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 import pandas as pd
 
 from . import render_html
-from .charts import Scale, ticks, line_path
+from .charts import Scale, ticks, line_path, sample_indices
 from .palette import AMBER
 from .templates import render_template
 
@@ -224,12 +224,6 @@ def plot_x(count: int, *, bars: bool = False, right: int = RIGHT) -> list[float]
     if count == 1:
         return [LEFT]
     return [LEFT + width * i / max(count - 1, 1) for i in range(count)]
-
-
-def sample_indices(count: int, maximum: int) -> list[int]:
-    if count <= maximum:
-        return list(range(count))
-    return [round(i * (count - 1) / (maximum - 1)) for i in range(maximum)]
 
 
 def date_ticks(dates: Sequence[datetime], xs: Sequence[float], *, intraday: bool = False) -> list[Tick]:

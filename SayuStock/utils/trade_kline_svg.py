@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from collections.abc import Sequence
 
 from .market.models import Bar
-from ..render.charts import ticks
+from ..render.charts import ticks, sample_indices
 from ..render.palette import (
     UP,
     BLUE,
@@ -33,7 +33,6 @@ from ..render.palette import (
     TEXT_SOFT,
     rgba,
 )
-from ..render.chart_page import sample_indices
 
 RIGHT_AXIS_W = 72.0
 BOTTOM_AXIS_H = 26.0

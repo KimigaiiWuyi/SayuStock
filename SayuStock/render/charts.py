@@ -186,3 +186,9 @@ def squarify(
         lay(row)
     laid = iter(rects)
     return [next(laid) if area > 0 else (x, y, 0.0, 0.0) for area in areas]
+
+
+def sample_indices(count: int, maximum: int) -> list[int]:
+    if count <= maximum:
+        return list(range(count))
+    return [round(i * (count - 1) / (maximum - 1)) for i in range(maximum)]

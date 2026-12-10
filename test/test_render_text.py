@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from dataclasses import replace
+from dataclasses import replace, dataclass
 
 import pytest
 from kline_fixtures import make_klines
@@ -22,6 +22,7 @@ from SayuStock.utils.market.models import (
     IntradaySeries,
 )
 from SayuStock.utils.trade_kline_svg import TradePoint, place_marks, holding_spans, build_trade_kline_svg
+from SayuStock.utils.papertrade_periods import holding_periods
 from SayuStock.utils.market.convert.dataframe import kline_to_df
 
 CHARTED_LABELS = (
@@ -385,3 +386,47 @@ def test_single_stock_text_five_day() -> None:
     )
     us_five = rt.single_stock_text(IntradaySeries(us_sym, us_pts, None, ndays=5, ref_close=140.0), ndays=5)
     assert "12-03 150.0(+7.14%)" in us_five and "12-04 138.0(-8.00%)" in us_five and "12-05" not in us_five
+
+
+def test_holding_periods_replay() -> None:
+    """持仓区间回放：孤立卖出被忽略，清仓段收口，未平段用 mark 与持仓成本估浮盈。"""
+
+    @dataclass(frozen=True, slots=True)
+    class _Fill:
+        side: str
+        price: float
+        qty: int
+        amount: float
+        fee: float
+        realized_pnl: float
+        executed_at: datetime
+
+    def fill(side: str, price: float, qty: int, day: int, realized: float = 0.0, fee: float = 5.0) -> _Fill:
+        return _Fill(side, price, qty, price * qty, fee, realized, datetime(2026, 1, day, 10, 0))
+
+    fills = [
+        fill("sell", 9.0, 100, 1, realized=50.0),
+        fill("buy", 10.0, 100, 2),
+        fill("buy", 11.0, 100, 3),
+        fill("sell", 12.0, 100, 4, realized=190.0),
+        fill("sell", 12.5, 100, 5, realized=140.0),
+        fill("buy", 10.0, 200, 6),
+    ]
+    periods = holding_periods(fills, mark_price=11.0, open_avg_cost=10.005)
+    assert len(periods) == 2
+    first, second = periods
+    assert first.closed_at == datetime(2026, 1, 5, 10, 0)
+    assert first.exit_price == 12.5 and first.entry_price == 10.0
+    assert first.buys == 2 and first.sells == 2
+    assert first.cost == 10.0 * 100 + 5.0 + 11.0 * 100 + 5.0
+    assert first.move_pct == pytest.approx(25.0)
+    expected_ret = 330.0 / first.cost * 100.0
+    assert first.return_pct == pytest.approx(expected_ret)
+    assert first.pnl == pytest.approx(330.0)
+    assert second.closed_at is None
+    assert second.exit_price == 11.0
+    assert second.pnl == pytest.approx((11.0 - 10.005) * 200)
+
+    no_mark = holding_periods(fills, mark_price=None, open_avg_cost=10.005)
+    assert len(no_mark) == 2
+    assert no_mark[1].pnl is None and no_mark[1].move_pct is None and no_mark[1].return_pct is None

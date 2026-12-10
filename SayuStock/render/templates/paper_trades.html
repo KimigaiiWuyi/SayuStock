@@ -17,11 +17,35 @@
 .paper-trade-col { margin-top: 12px; }
 .paper-trade-col .ex-th, .paper-trade-col .ex-tr { grid-template-columns: 92px 52px 1fr 108px 92px 96px; }
 .paper-trade-col .ex-tr { min-height: 44px; }
+.trade-period { margin-top: 16px; }
+.trade-period-head { margin-bottom: 6px; }
+.trade-period-head .ex-h2 { font-size: 15px; }
+.trade-period-table .ex-th, .trade-period-table .ex-tr { grid-template-columns: 150px 64px 180px 100px 120px 110px 100px; }
+.trade-period-table .ex-tr { min-height: 34px; padding-top: 5px; padding-bottom: 5px; }
 {% endblock %}
 {% block content %}
 {{ heading(eyebrow, title, subtitle, badge, badge_tone) }}
 <section class="panel ex-panel trade-head-panel">
   {{ metrics(metrics_values, "five") }}
+  {% if period_rows %}
+  <div class="trade-period">
+    <div class="row between trade-period-head"><h2 class="ex-h2">持仓区间</h2><span class="ex-note">{{ period_rows | length }} 段</span></div>
+    <div class="ex-table trade-period-table">
+      <div class="ex-th"><span>区间</span><span>状态</span><span>建仓价 → 清仓/现价</span><span class="ex-right">区间涨跌</span><span class="ex-right">投入</span><span class="ex-right">盈亏</span><span class="ex-right">收益率</span></div>
+      {% for row in period_rows %}
+      <div class="ex-tr{% if loop.index0 is even %} ex-tr-striped{% endif %}">
+        <span class="ex-note">{{ row.span }}</span>
+        <span>{{ row.state }}</span>
+        <span>{{ row.prices }}</span>
+        <span class="ex-right {{ row.move_tone }}">{{ row.move }}</span>
+        <span class="ex-right">{{ row.cost }}</span>
+        <span class="ex-right {{ row.pnl_tone }}">{{ row.pnl }}</span>
+        <span class="ex-right {{ row.ret_tone }}">{{ row.ret }}</span>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
 </section>
 {% if warning_lines %}
 <section class="panel ex-warn-panel">

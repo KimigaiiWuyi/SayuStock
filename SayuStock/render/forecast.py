@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 
-from .charts import Scale
+from .charts import Scale, sample_indices
 from .palette import BLUE, GREEN, ORANGE
 from .chart_page import (
     TOP,
@@ -28,7 +28,6 @@ from .chart_page import (
     date_ticks,
     number_text,
     panel_scale,
-    sample_indices,
 )
 
 Values = Sequence[object] | NDArray[np.floating]

@@ -68,6 +68,7 @@ from SayuStock.utils.papertrade_trades_html import (
     CHART_H as TRADES_CHART_H,
     CHART_W as TRADES_CHART_W,
     TradeRow,
+    PeriodRow,
     build_papertrade_trades_html,
 )
 from SayuStock.utils.market.adapters.eastmoney.parse_value import parse_value_series_payload
@@ -1181,7 +1182,7 @@ def test_papertrade_trade_marks_page_render(require_render_runtime: None) -> Non
             Metric("已实现盈亏", "+1,200", "up"),
             Metric("卖出胜率", "100%", note="1/1"),
             Metric("当前持仓", "1,200 股", note="成本 11.60"),
-            Metric("区间涨跌", "+6.20%", "up"),
+            Metric("持仓收益率", "+10.34%", "up", note="2 段持仓，明细见下"),
         ),
         svg=svg,
         empty="",
@@ -1195,8 +1196,17 @@ def test_papertrade_trade_marks_page_render(require_render_runtime: None) -> Non
         failures=[Failure("示例股份(600001)", "东方财富网络异常")],
         warn_title="⚠ 示例股份(600001) 日 K 获取失败",
         footer="数据来源：东方财富 | SayuStock 模拟盘买卖点",
+        period_rows=[
+            PeriodRow(
+                "08-01 → 08-20", "已清仓", "11.20 → 12.40", "+10.71%", "up", "11,205", "+1,200", "up", "+10.71%", "up"
+            ),
+            PeriodRow(
+                "08-21 → 持仓中", "持仓中", "11.80 → 12.10", "+2.54%", "up", "14,160", "+360", "up", "+2.54%", "up"
+            ),
+        ],
     )
     assert "trade-chart-panel" in html and "paper-trade-col" in html and "ex-warn-panel" in html
+    assert "trade-period" in html and "持仓中" in html
     assert "legend-dot band" in html and "trade-note" in html and "trade-caption" in html
     png = asyncio.run(render_html(html, width=TRADES_WIDTH, label="模拟盘买卖点"))
     _save_evidence("extras", "paper-trades", png, min_w=round(TRADES_WIDTH * 1.5), min_h=600)

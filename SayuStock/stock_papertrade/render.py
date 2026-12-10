@@ -24,6 +24,7 @@ from ..utils.index_quotes import quote_index_items
 from ..utils.market.enums import KlinePeriod
 from ..utils.market.display import source_footer, market_error_text
 from ..utils.trade_kline_svg import TradePoint, build_trade_kline_svg
+from ..utils.papertrade_periods import HoldingPeriod, holding_periods
 from ..utils.paper_holdings_html import (
     SPARK_H,
     SPARK_W,
@@ -38,6 +39,7 @@ from ..utils.papertrade_trades_html import (
     CHART_H,
     CHART_W,
     TradeRow,
+    PeriodRow,
     build_papertrade_trades_html,
 )
 from ..utils.database.papertrade_models import (
@@ -517,6 +519,36 @@ def _trade_rows(trades: Sequence[SayuPaperTrade]) -> list[TradeRow]:
     return rows
 
 
+def _pct_text(value: float | None) -> str:
+    return f"{value:+.2f}%" if value is not None else "—"
+
+
+def _period_rows(periods: Sequence[HoldingPeriod]) -> list[PeriodRow]:
+    rows: list[PeriodRow] = []
+    for period in periods:
+        closed = period.closed_at is not None
+        end_day = f"{period.closed_at:%m-%d}" if closed else "持仓中"
+        rows.append(
+            PeriodRow(
+                span=f"{period.opened_at:%m-%d} → {end_day}",
+                state="已清仓" if closed else "持仓中",
+                prices=(
+                    f"{period.entry_price:.2f} → {period.exit_price:.2f}"
+                    if period.exit_price is not None
+                    else f"{period.entry_price:.2f} → —"
+                ),
+                move=_pct_text(period.move_pct),
+                move_tone=direction(period.move_pct),
+                cost=f"{period.cost:,.0f}",
+                pnl=_money(period.pnl) if period.pnl is not None else "—",
+                pnl_tone=direction(period.pnl),
+                ret=_pct_text(period.return_pct),
+                ret_tone=direction(period.return_pct),
+            )
+        )
+    return rows
+
+
 def _trades_ai_text(
     account: SayuPaperAccount,
     stock: _TradeStock,
@@ -525,6 +557,7 @@ def _trades_ai_text(
     stats: _TradeStats,
     others: Sequence[str],
     grouped: Mapping[str, list[SayuPaperTrade]],
+    periods: Sequence[HoldingPeriod],
 ) -> str:
     state = f"持仓 {stock.qty:,} 股 成本 {stock.avg_cost:.2f}" if stock.qty else "已清仓"
     lines = [
@@ -544,9 +577,51 @@ def _trades_ai_text(
         lines.append(f"日 K {chart.bars} 根（{adjust_text}），区间 {chart.first_close:.2f} → {chart.last_close:.2f}")
     if chart.late:
         lines.append(f"{chart.late} 笔成交晚于最新 K 线 {chart.last_bar}，图上未标出")
+    if periods:
+        lines.append("持仓区间：")
+        for period in periods:
+            closed = period.closed_at is not None
+            end_day = f"{period.closed_at:%m-%d}" if closed else "持仓中"
+            span = f"{period.opened_at:%m-%d}→{end_day}"
+            exit_label = "清仓" if closed else "现价"
+            exit_price = f"{period.exit_price:.2f}" if period.exit_price is not None else "—"
+            pnl_text = _money(period.pnl) if period.pnl is not None else "—"
+            lines.append(
+                f"  {span} {'已清仓' if closed else '持仓中'} 建仓 {period.entry_price:.2f}→{exit_label} {exit_price}"
+                f" 涨跌 {_pct_text(period.move_pct)} 投入 {period.cost:,.0f}"
+                f" 盈亏 {pnl_text} 收益率 {_pct_text(period.return_pct)}"
+            )
     if others:
         lines.append("同盘其他有成交的票：" + "、".join(_other_stock_labels(others, grouped)))
     return "\n".join(lines)
+
+
+def _period_return(periods: Sequence[HoldingPeriod]) -> float | None:
+    computable = [item for item in periods if item.pnl is not None]
+    if not computable:
+        return None
+    total_cost = sum(item.cost for item in computable)
+    if total_cost <= 0:
+        return None
+    total_pnl = sum(item.pnl for item in computable if item.pnl is not None)
+    return total_pnl / total_cost * 100.0
+
+
+def _metric_return_value(periods: Sequence[HoldingPeriod]) -> str:
+    ret = _period_return(periods)
+    return f"{ret:+.2f}%" if ret is not None else "—"
+
+
+def _metric_return_tone(periods: Sequence[HoldingPeriod]) -> Tone:
+    return direction(_period_return(periods))
+
+
+def _metric_return_note(periods: Sequence[HoldingPeriod]) -> str:
+    if len(periods) != 1:
+        return f"{len(periods)} 段持仓，明细见下" if periods else ""
+    only = periods[0]
+    tail = "清仓" if only.closed_at is not None else "现价"
+    return f"建仓→{tail} {_pct_text(only.move_pct)}"
 
 
 async def draw_papertrade_trades(account_id: int, *, stock_code: str | None = None) -> bytes | str:
@@ -596,7 +671,10 @@ async def draw_papertrade_trades(account_id: int, *, stock_code: str | None = No
 
     stats = _trade_stats(rows)
     win_rate = stats.wins / stats.sells * 100.0 if stats.sells else 0.0
-    move = (chart.last_close - chart.first_close) / chart.first_close * 100.0 if chart.first_close else None
+    mark = chart.last_close if chart.bars else None
+    if mark is None and position is not None and position.last_quote_price is not None:
+        mark = float(position.last_quote_price)
+    periods = holding_periods(rows, mark_price=mark, open_avg_cost=stock.avg_cost)
     period = f"{rows[0].executed_at:%m-%d} → {rows[-1].executed_at:%m-%d}"
     metrics = (
         Metric("成交笔数", f"{stats.count}", note=f"买 {stats.buys} · 卖 {stats.sells}"),
@@ -607,7 +685,12 @@ async def draw_papertrade_trades(account_id: int, *, stock_code: str | None = No
             f"{stock.qty:,} 股" if stock.qty else "已清仓",
             note=f"成本 {stock.avg_cost:.2f}" if stock.qty else "",
         ),
-        Metric("区间涨跌", f"{move:+.2f}%" if move is not None else "—", direction(move)),
+        Metric(
+            "持仓收益率",
+            _metric_return_value(periods),
+            _metric_return_tone(periods),
+            note=_metric_return_note(periods),
+        ),
     )
     others = [code for code in order if code != target]
     note = ""
@@ -618,7 +701,7 @@ async def draw_papertrade_trades(account_id: int, *, stock_code: str | None = No
         note = f"同盘其他有成交的票：{listed}{tail}。发「模拟盘买卖点 <代码>」切换。"
 
     _ai_return_page(
-        _trades_ai_text(acc, stock, rows, chart, stats, others, grouped),
+        _trades_ai_text(acc, stock, rows, chart, stats, others, grouped, periods),
         "模拟盘买卖点",
     )
     html = build_papertrade_trades_html(
@@ -639,6 +722,7 @@ async def draw_papertrade_trades(account_id: int, *, stock_code: str | None = No
         note=note,
         failures=failures,
         warn_title=warn_title,
+        period_rows=_period_rows(periods),
         footer=source_footer(chart.provider, note="模拟盘买卖点")
         if chart.provider
         else "数据来源：未标注 | SayuStock 模拟盘买卖点",
