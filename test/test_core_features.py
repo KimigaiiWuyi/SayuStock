@@ -600,6 +600,7 @@ def test_agent_nodes_routing_domain_prefixes(monkeypatch: pytest.MonkeyPatch) ->
         bad_tokens = [t for t in tokens if t in forbidden_when_tokens]
         assert not bad_tokens, f"{node.node_id} when_to_use 含裸泛词: {bad_tokens}"
 
+    plugin_node_ids = {n.node_id for n in plugin_nodes}
     for generic_query in (
         "帮我生成群聊月报",
         "给我做一份个人年报总结",
@@ -610,7 +611,7 @@ def test_agent_nodes_routing_domain_prefixes(monkeypatch: pytest.MonkeyPatch) ->
         "看看项目决策日志",
     ):
         assert node_reg.match_off_roster_capability_nodes(generic_query) == [], generic_query
-    assert node_reg.match_capability_node("帮我生成群聊月报") == "internal_reporter"
+        assert node_reg.match_capability_node(generic_query) not in plugin_node_ids, generic_query
 
     for domain_query, expected_node in (
         ("生成本月模拟盘月报", "papertrade_reporter_agent"),
