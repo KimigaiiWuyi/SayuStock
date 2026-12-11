@@ -1214,6 +1214,7 @@ def test_papertrade_trade_marks_page_render(require_render_runtime: None) -> Non
 
 def test_papertrade_summary_page_render(require_render_runtime: None) -> None:
     """模拟盘汇总页：真渲染出图，净值曲线 + 日收益热力图 + 月度盈亏 + 双列按票表齐全。"""
+    from SayuStock.stock_papertrade import render as paper_render
     from SayuStock.utils.papertrade_summary_html import (
         PAGE_W as SUMMARY_WIDTH,
         MonthBar,
@@ -1225,6 +1226,8 @@ def test_papertrade_summary_page_render(require_render_runtime: None) -> None:
         build_daily_heatmap_svg,
         build_papertrade_summary_html,
     )
+
+    assert (paper_render.SUMMARY_W, paper_render.PAGE_W) == (SUMMARY_WIDTH, TRADES_WIDTH)
 
     days = [date(2026, 7, 1) + timedelta(days=i) for i in range(90)]
 

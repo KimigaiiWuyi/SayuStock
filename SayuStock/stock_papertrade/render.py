@@ -51,6 +51,7 @@ from ..utils.papertrade_trades_html import (
     build_papertrade_trades_html,
 )
 from ..utils.papertrade_summary_html import (
+    PAGE_W as SUMMARY_W,
     MonthBar,
     DayReturn,
     SummaryRow,
@@ -999,4 +1000,4 @@ async def draw_papertrade_summary(account_id: int) -> bytes | str:
         if bench_provider
         else "数据来源：内部账本 | SayuStock 模拟盘汇总",
     )
-    return await _render_page(html, width=PAGE_W, label="模拟盘汇总")
+    return await _render_page(html, width=SUMMARY_W, label="模拟盘汇总")
