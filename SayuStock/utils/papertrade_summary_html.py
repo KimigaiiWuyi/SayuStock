@@ -29,10 +29,10 @@ from ..render.palette import (
 from ..render.extras_ui import Metric
 from ..render.templates import render_template
 
-PAGE_W = 1130
+PAGE_W = 1240
 PANEL_PAD = 18
-COL_GAP = 14
-LEFT_W = 596
+COL_GAP = 16
+LEFT_W = 600
 CHART_W = LEFT_W - PANEL_PAD * 2
 
 _PAD_L = 52.0
@@ -74,7 +74,6 @@ class SummaryRow:
     pnl_tone: str
     ret: str
     ret_tone: str
-    trades: str = ""
 
 
 def _pct_label(value: float) -> str:
@@ -238,7 +237,7 @@ def _heat_color(pct: float | None, cap: float) -> str:
     return mix(UP if pct > 0 else DOWN, PAGE, 0.16 + 0.72 * share)
 
 
-def build_daily_heatmap_svg(points: Sequence[DayReturn], *, width: float = CHART_W, height: float = 148.0) -> str:
+def build_daily_heatmap_svg(points: Sequence[DayReturn], *, width: float = CHART_W, height: float = 145.0) -> str:
     """日收益热力图：工作日为行、周为列，红涨绿跌，颜色深浅按幅度归一。"""
     if not points:
         return ""

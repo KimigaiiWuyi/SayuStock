@@ -770,7 +770,6 @@ def _summary_row(item: StockSummary) -> SummaryRow:
         pnl_tone=direction(item.pnl),
         ret=f"{ret:+.2f}%" if ret is not None else "—",
         ret_tone=direction(ret),
-        trades=f"买 {item.buys} · 卖 {item.sells}",
     )
 
 
@@ -938,7 +937,7 @@ async def draw_papertrade_summary(account_id: int) -> bytes | str:
         equity_caption = "盘净值与沪深 300 均按各自首日归一为 0% · 绿色竖带为净值最大回撤区间" + (
             f"（峰值 {peak:%m-%d} → 谷值 {trough:%m-%d}）" if peak and trough else ""
         )
-        equity_svg = build_equity_svg(equity, bench, dd=dd_pair, dd_label=dd_label, height=260.0)
+        equity_svg = build_equity_svg(equity, bench, dd=dd_pair, dd_label=dd_label, height=280.0)
 
     monthly = monthly_realized(trades)
     bars = [MonthBar(key[2:], value) for key, value in monthly]

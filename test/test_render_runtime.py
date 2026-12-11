@@ -1281,11 +1281,9 @@ def test_papertrade_summary_page_render(require_render_runtime: None) -> None:
         ),
         heatmap_caption="按相邻收盘净值快照计算日收益率，红涨绿跌、颜色越深幅度越大；每周一列，周一至周五逐行",
         stock_rows=[
-            SummaryRow("示例股份", "600001", "3", "2胜1负", "86,400", "+12,300", "up", "+14.24%", "up", "买 3 · 卖 2"),
-            SummaryRow(
-                "示例电子", "600002", "1", "0胜1负", "42,100", "-3,210", "down", "-7.62%", "down", "买 1 · 卖 1"
-            ),
-            SummaryRow("示例能源", "600003", "1", "1胜0负", "31,200", "+2,860", "up", "+9.17%", "up", "买 1 · 卖 0"),
+            SummaryRow("示例股份", "600001", "3", "2胜1负", "86,400", "+12,300", "up", "+14.24%", "up"),
+            SummaryRow("示例电子", "600002", "1", "0胜1负", "42,100", "-3,210", "down", "-7.62%", "down"),
+            SummaryRow("示例能源", "600003", "1", "1胜0负", "31,200", "+2,860", "up", "+9.17%", "up"),
         ],
         stocks_title="按票汇总（按盈亏降序）",
         note="带 * 的盈亏缺最新现价，只统计已实现部分。",
@@ -1296,6 +1294,6 @@ def test_papertrade_summary_page_render(require_render_runtime: None) -> None:
     assert "summary-chart-panel" in html and "summary-stock" in html and "净值曲线" in html
     assert "最大回撤" in html and "按票汇总" in html and "月度已实现盈亏" in html
     assert "每日收益热力图" in html and "summary-heat-stats" in html and "summary-stock-cols" in html
-    assert html.count('class="ss-row"') == 3 and "买 3 · 卖 2" in html
+    assert html.count('class="ss-row"') == 3 and "盈亏 / 收益率 / 投入" in html and ">86,400<" in html
     png = asyncio.run(render_html(html, width=SUMMARY_WIDTH, label="模拟盘汇总"))
     _save_evidence("extras", "paper-summary", png, min_w=round(SUMMARY_WIDTH * 1.5), min_h=600)
