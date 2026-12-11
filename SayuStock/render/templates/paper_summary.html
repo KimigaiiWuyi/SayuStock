@@ -2,7 +2,10 @@
 {% from "extras_macros.html" import heading, metrics %}
 {% block style %}
 .summary-head-panel { margin-top: 14px; }
-.summary-chart-panel { margin-top: 14px; padding: {{ panel_pad }}px; }
+.summary-body { display: grid; grid-template-columns: {{ left_w }}px minmax(0, 1fr); gap: {{ col_gap }}px;
+  margin-top: 14px; align-items: start; }
+.summary-col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.summary-chart-panel { padding: {{ panel_pad }}px; }
 .summary-chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; margin-bottom: 12px; }
 .summary-legend { display: flex; align-items: center; gap: 14px; font-size: 13px; color: {{ MUTED }}; }
 .legend-line { display: inline-block; width: 18px; height: 3px; margin-right: 6px; border-radius: 1px; vertical-align: middle; }
@@ -10,13 +13,31 @@
 .legend-line.bench { background: {{ MUTED }}; }
 .legend-band { display: inline-block; width: 9px; height: 9px; margin-right: 6px; border-radius: 2px;
   background: {{ rgba(DOWN, 0.18) }}; border: 1px solid {{ rgba(DOWN, 0.45) }}; }
+.legend-cell { display: inline-block; width: 9px; height: 9px; margin-right: 5px; border-radius: 2px; vertical-align: middle; }
+.legend-cell.up { background: {{ mix(UP, PAGE, 0.7) }}; }
+.legend-cell.down { background: {{ mix(DOWN, PAGE, 0.7) }}; }
 .summary-chart svg { display: block; }
 .summary-caption { margin-top: 12px; font-size: 13px; line-height: 1.5; color: {{ MUTED }}; }
+.summary-heat-stats { display: flex; gap: 10px; margin-top: 12px; }
+.heat-stat { flex: 1; min-width: 0; padding: 7px 9px; background: {{ rgba(SURFACE, 0.70) }}; border-radius: 6px; }
+.heat-label { font-size: 12px; color: {{ MUTED }}; }
+.heat-value { margin-top: 2px; font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.heat-note { margin-top: 1px; font-size: 11px; color: {{ MUTED }}; }
 .summary-note { margin-top: 12px; padding: 10px 14px; font-size: 13px; line-height: 1.55; color: {{ TEXT_SOFT }};
   background: {{ rgba(SURFACE, 0.70) }}; border: 1px solid {{ GRID }}; border-radius: 8px; overflow-wrap: anywhere; }
-.summary-stock { margin-top: 12px; }
-.summary-stock .ex-th, .summary-stock .ex-tr { grid-template-columns: 1fr 72px 110px 118px 118px 108px; }
-.summary-stock .ex-tr { min-height: 42px; }
+.summary-stocks { padding: {{ panel_pad }}px; }
+.summary-stock-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; margin-top: 10px; }
+.summary-stock { min-width: 0; }
+.summary-stock .ss-head { display: flex; justify-content: space-between; align-items: baseline; padding: 0 2px 7px;
+  font-size: 12px; color: {{ MUTED }}; border-bottom: 1px solid {{ GRID }}; }
+.ss-row { padding: 9px 2px; border-bottom: 1px solid {{ GRID_SOFT }}; }
+.ss-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.ss-name { min-width: 0; font-size: 16px; font-weight: 670; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ss-pnl { flex: none; font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.ss-sub { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-top: 4px; }
+.ss-meta { min-width: 0; font-size: 12px; color: {{ MUTED }}; }
+.ss-ret { flex: none; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.ss-foot { margin-top: 3px; font-size: 12px; color: {{ MUTED }}; }
 {% endblock %}
 {% block content %}
 {{ heading(eyebrow, title, subtitle, badge, badge_tone) }}
@@ -29,43 +50,79 @@
   {% for line in warning_lines %}<div class="ex-note">{{ line }}</div>{% endfor %}
 </section>
 {% endif %}
-<section class="panel summary-chart-panel">
-  <div class="summary-chart-head">
-    <h2 class="ex-h2">净值曲线</h2>
-    <div class="summary-legend">
-      <span><i class="legend-line equity"></i>盘净值</span>
-      <span><i class="legend-line bench"></i>沪深 300</span>
-      <span><i class="legend-band"></i>最大回撤</span>
+<div class="summary-body">
+  <div class="summary-col">
+    <section class="panel summary-chart-panel">
+      <div class="summary-chart-head">
+        <h2 class="ex-h2">净值曲线</h2>
+        <div class="summary-legend">
+          <span><i class="legend-line equity"></i>盘净值</span>
+          <span><i class="legend-line bench"></i>沪深 300</span>
+          <span><i class="legend-band"></i>最大回撤</span>
+        </div>
+      </div>
+      <div class="summary-chart">
+        {% if equity_svg %}{{ equity_svg | safe }}{% else %}<div class="ex-empty">暂无净值快照，收盘后每日写入</div>{% endif %}
+      </div>
+      <div class="summary-caption">{{ equity_caption }}</div>
+    </section>
+    <section class="panel summary-chart-panel">
+      <div class="summary-chart-head">
+        <h2 class="ex-h2">每日收益热力图</h2>
+        <div class="summary-legend">
+          <span><i class="legend-cell up"></i>上涨</span>
+          <span><i class="legend-cell down"></i>下跌</span>
+          <span>空＝无快照</span>
+        </div>
+      </div>
+      <div class="summary-chart">
+        {% if heatmap_svg %}{{ heatmap_svg | safe }}{% else %}<div class="ex-empty">暂无净值快照，收盘后每日写入</div>{% endif %}
+      </div>
+      {% if heatmap_stats %}
+      <div class="summary-heat-stats">
+        {% for item in heatmap_stats %}
+        <div class="heat-stat">
+          <div class="heat-label">{{ item.label }}</div>
+          <div class="heat-value {{ item.tone if item.tone in ("up", "down", "flat") else "" }}">{{ item.value }}</div>
+          {% if item.note %}<div class="heat-note">{{ item.note }}</div>{% endif %}
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+      <div class="summary-caption">{{ heatmap_caption }}</div>
+    </section>
+    <section class="panel summary-chart-panel">
+      <div class="summary-chart-head"><h2 class="ex-h2">月度已实现盈亏</h2></div>
+      <div class="summary-chart">
+        {% if monthly_svg %}{{ monthly_svg | safe }}{% else %}<div class="ex-empty">暂无卖出成交</div>{% endif %}
+      </div>
+    </section>
+  </div>
+  {% if stock_cols %}
+  <section class="panel summary-stocks">
+    <div class="row between"><h2 class="ex-h2">{{ stocks_title }}</h2><span class="ex-note">{{ stock_rows | length }} 只</span></div>
+    <div class="summary-stock-cols">
+      {% for col in stock_cols %}
+      <div class="summary-stock">
+        <div class="ss-head"><span>标的</span><span>盈亏 / 收益率</span></div>
+        {% for row in col %}
+        <div class="ss-row">
+          <div class="ss-top">
+            <span class="ss-name">{{ row.name }}</span>
+            <span class="ss-pnl {{ row.pnl_tone }}">{{ row.pnl }}</span>
+          </div>
+          <div class="ss-sub">
+            <span class="ss-meta">{{ row.code }} · {{ row.segments }}段 · {{ row.win_loss }}</span>
+            <span class="ss-ret {{ row.ret_tone }}">{{ row.ret }}</span>
+          </div>
+          <div class="ss-foot">投入 {{ row.cost }}{% if row.trades %} · {{ row.trades }}{% endif %}</div>
+        </div>
+        {% endfor %}
+      </div>
+      {% endfor %}
     </div>
-  </div>
-  <div class="summary-chart">
-    {% if equity_svg %}{{ equity_svg | safe }}{% else %}<div class="ex-empty">暂无净值快照，收盘后每日写入</div>{% endif %}
-  </div>
-  <div class="summary-caption">{{ equity_caption }}</div>
-</section>
-<section class="panel summary-chart-panel">
-  <div class="summary-chart-head"><h2 class="ex-h2">月度已实现盈亏</h2></div>
-  <div class="summary-chart">
-    {% if monthly_svg %}{{ monthly_svg | safe }}{% else %}<div class="ex-empty">暂无卖出成交</div>{% endif %}
-  </div>
-</section>
-{% if stock_rows %}
-<section class="panel ex-panel" style="margin-top: 14px;">
-  <div class="row between"><h2 class="ex-h2">{{ stocks_title }}</h2><span class="ex-note">{{ stock_rows | length }} 只</span></div>
-  <div class="ex-table summary-stock">
-    <div class="ex-th"><span>标的</span><span class="ex-right">段数</span><span class="ex-right">胜/负</span><span class="ex-right">投入</span><span class="ex-right">盈亏</span><span class="ex-right">收益率</span></div>
-    {% for row in stock_rows %}
-    <div class="ex-tr{% if loop.index0 is even %} ex-tr-striped{% endif %}">
-      <div><div class="ex-name">{{ row.name }}</div><div class="ex-code">{{ row.code }}</div></div>
-      <span class="ex-right">{{ row.segments }}</span>
-      <span class="ex-right">{{ row.win_loss }}</span>
-      <span class="ex-right">{{ row.cost }}</span>
-      <span class="ex-right {{ row.pnl_tone }}">{{ row.pnl }}</span>
-      <span class="ex-right {{ row.ret_tone }}">{{ row.ret }}</span>
-    </div>
-    {% endfor %}
-  </div>
-</section>
-{% endif %}
+  </section>
+  {% endif %}
+</div>
 {% if note %}<div class="summary-note">{{ note }}</div>{% endif %}
 {% endblock %}

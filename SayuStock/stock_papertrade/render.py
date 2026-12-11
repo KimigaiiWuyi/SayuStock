@@ -52,10 +52,12 @@ from ..utils.papertrade_trades_html import (
 )
 from ..utils.papertrade_summary_html import (
     MonthBar,
+    DayReturn,
     SummaryRow,
     EquityPoint,
     build_equity_svg,
     build_monthly_bars_svg,
+    build_daily_heatmap_svg,
     build_papertrade_summary_html,
 )
 from ..utils.database.papertrade_models import (
@@ -768,6 +770,7 @@ def _summary_row(item: StockSummary) -> SummaryRow:
         pnl_tone=direction(item.pnl),
         ret=f"{ret:+.2f}%" if ret is not None else "—",
         ret_tone=direction(ret),
+        trades=f"买 {item.buys} · 卖 {item.sells}",
     )
 
 
@@ -817,6 +820,23 @@ def _summary_ai_text(
         lines.append("按票盈亏（降序，* 为缺现价只计已实现）：")
         lines.extend(f"  {row.name}({row.code}) {row.win_loss} 盈亏 {row.pnl} 收益率 {row.ret}" for row in rows[:8])
     return "\n".join(lines)
+
+
+def _heat_stats(points: Sequence[DayReturn]) -> tuple[Metric, ...]:
+    valid = [(point.day, point.pct) for point in points if point.pct is not None and isfinite(point.pct)]
+    if not valid:
+        return ()
+    ups = sum(1 for _, pct in valid if pct > 0)
+    downs = sum(1 for _, pct in valid if pct < 0)
+    best_day, best = max(valid, key=lambda item: item[1])
+    worst_day, worst = min(valid, key=lambda item: item[1])
+    return (
+        Metric("上涨", f"{ups} 天", "up"),
+        Metric("下跌", f"{downs} 天", "down"),
+        Metric("日胜率", f"{ups / len(valid):.0%}", direction(ups - downs), note=f"{ups}/{len(valid)}"),
+        Metric("最好", f"{best:+.2f}%", "up", note=f"{best_day:%m-%d}"),
+        Metric("最差", f"{worst:+.2f}%", "down", note=f"{worst_day:%m-%d}"),
+    )
 
 
 async def draw_papertrade_summary(account_id: int) -> bytes | str:
@@ -918,11 +938,26 @@ async def draw_papertrade_summary(account_id: int) -> bytes | str:
         equity_caption = "盘净值与沪深 300 均按各自首日归一为 0% · 绿色竖带为净值最大回撤区间" + (
             f"（峰值 {peak:%m-%d} → 谷值 {trough:%m-%d}）" if peak and trough else ""
         )
-        equity_svg = build_equity_svg(equity, bench, dd=dd_pair, dd_label=dd_label)
+        equity_svg = build_equity_svg(equity, bench, dd=dd_pair, dd_label=dd_label, height=260.0)
 
     monthly = monthly_realized(trades)
     bars = [MonthBar(key[2:], value) for key, value in monthly]
-    monthly_svg = build_monthly_bars_svg(bars)
+    monthly_svg = build_monthly_bars_svg(bars, height=140.0)
+
+    day_points: list[DayReturn] = []
+    prev_equity: float | None = None
+    for snap in snapshots:
+        current = float(snap.total_equity)
+        pct = (current / prev_equity - 1.0) * 100.0 if prev_equity and prev_equity > 0 else None
+        day_points.append(DayReturn(snap.trade_date, pct))
+        prev_equity = current
+    heatmap_svg = build_daily_heatmap_svg(day_points)
+    heatmap_stats = _heat_stats(day_points)
+    heatmap_caption = (
+        "按相邻收盘净值快照计算日收益率，红涨绿跌、颜色越深幅度越大；每周一列，周一至周五逐行"
+        if day_points
+        else "暂无净值快照，收盘后每日写入"
+    )
 
     rows = [_summary_row(item) for item in summaries]
     note = ""
@@ -935,6 +970,11 @@ async def draw_papertrade_summary(account_id: int) -> bytes | str:
         f"胜率（按段）{metrics[2].value} {metrics[2].note}；盈亏比 {metrics[3].value}；"
         f"平均持有 {metrics[4].value}；累计收益率 {metrics[5].value} {dd_note}",
     ]
+    if heatmap_stats:
+        heat_text = " · ".join(
+            f"{item.label} {item.value}{f'（{item.note}）' if item.note else ''}" for item in heatmap_stats
+        )
+        stat_lines.append(f"日收益（快照）：{heat_text}")
     _ai_return_page(_summary_ai_text(acc, stat_lines, rows, snapshots, bool(failures)), "模拟盘汇总")
 
     span = f"{trades[0].executed_at:%Y-%m-%d} → {trades[-1].executed_at:%m-%d}"
@@ -948,6 +988,9 @@ async def draw_papertrade_summary(account_id: int) -> bytes | str:
         equity_svg=equity_svg,
         equity_caption=equity_caption,
         monthly_svg=monthly_svg,
+        heatmap_svg=heatmap_svg,
+        heatmap_stats=heatmap_stats,
+        heatmap_caption=heatmap_caption,
         stock_rows=rows,
         stocks_title="按票汇总（按盈亏降序）",
         note=note,

@@ -1213,14 +1213,16 @@ def test_papertrade_trade_marks_page_render(require_render_runtime: None) -> Non
 
 
 def test_papertrade_summary_page_render(require_render_runtime: None) -> None:
-    """模拟盘汇总页：真渲染出图，净值曲线 + 月度盈亏 + 按票表齐全。"""
+    """模拟盘汇总页：真渲染出图，净值曲线 + 日收益热力图 + 月度盈亏 + 双列按票表齐全。"""
     from SayuStock.utils.papertrade_summary_html import (
         PAGE_W as SUMMARY_WIDTH,
         MonthBar,
+        DayReturn,
         SummaryRow,
         EquityPoint,
         build_equity_svg,
         build_monthly_bars_svg,
+        build_daily_heatmap_svg,
         build_papertrade_summary_html,
     )
 
@@ -1234,11 +1236,21 @@ def test_papertrade_summary_page_render(require_render_runtime: None) -> None:
     equity = [EquityPoint(day.strftime("%m-%d"), pct) for day, pct in zip(days, equity_pct, strict=True)]
     bench = [EquityPoint(day.strftime("%m-%d"), sin(i / 12) * 2) for i, day in enumerate(days)]
     dd = (equity_pct.index(max(equity_pct[:45])), 55)
-    equity_svg = build_equity_svg(equity, bench, dd=dd, dd_label="最大回撤 -7.20%")
+    equity_svg = build_equity_svg(equity, bench, dd=dd, dd_label="最大回撤 -7.20%", height=260.0)
     assert equity_svg.startswith("<svg") and "盘" not in equity_svg
 
+    day_returns = [DayReturn(day, equity_pct[i] - equity_pct[i - 1] if i else None) for i, day in enumerate(days)]
+    heatmap_svg = build_daily_heatmap_svg(day_returns, height=132.0)
+    assert heatmap_svg.startswith("<svg") and heatmap_svg.count("<rect") > 55 and "月" in heatmap_svg
+
     monthly_svg = build_monthly_bars_svg(
-        [MonthBar("26-07", 12500.0), MonthBar("26-08", -8300.0), MonthBar("26-09", 21000.0), MonthBar("26-10", -4200.0)]
+        [
+            MonthBar("26-07", 12500.0),
+            MonthBar("26-08", -8300.0),
+            MonthBar("26-09", 21000.0),
+            MonthBar("26-10", -4200.0),
+        ],
+        height=140.0,
     )
     assert monthly_svg.startswith("<svg") and "2.1万" in monthly_svg
 
@@ -1259,9 +1271,21 @@ def test_papertrade_summary_page_render(require_render_runtime: None) -> None:
         equity_svg=equity_svg,
         equity_caption="盘净值与沪深 300 均按各自首日归一为 0% · 绿色竖带为净值最大回撤区间（峰值 09-02 → 谷值 10-21）",
         monthly_svg=monthly_svg,
+        heatmap_svg=heatmap_svg,
+        heatmap_stats=(
+            Metric("上涨", "48 天", "up"),
+            Metric("下跌", "41 天", "down"),
+            Metric("日胜率", "54%", "up", note="48/89"),
+            Metric("最好", "+2.31%", "up", note="09-30"),
+            Metric("最差", "-2.08%", "down", note="08-12"),
+        ),
+        heatmap_caption="按相邻收盘净值快照计算日收益率，红涨绿跌、颜色越深幅度越大；每周一列，周一至周五逐行",
         stock_rows=[
-            SummaryRow("示例股份", "600001", "3", "2胜1负", "86,400", "+12,300", "up", "+14.24%", "up"),
-            SummaryRow("示例电子", "600002", "1", "0胜1负", "42,100", "-3,210", "down", "-7.62%", "down"),
+            SummaryRow("示例股份", "600001", "3", "2胜1负", "86,400", "+12,300", "up", "+14.24%", "up", "买 3 · 卖 2"),
+            SummaryRow(
+                "示例电子", "600002", "1", "0胜1负", "42,100", "-3,210", "down", "-7.62%", "down", "买 1 · 卖 1"
+            ),
+            SummaryRow("示例能源", "600003", "1", "1胜0负", "31,200", "+2,860", "up", "+9.17%", "up", "买 1 · 卖 0"),
         ],
         stocks_title="按票汇总（按盈亏降序）",
         note="带 * 的盈亏缺最新现价，只统计已实现部分。",
@@ -1271,5 +1295,7 @@ def test_papertrade_summary_page_render(require_render_runtime: None) -> None:
     )
     assert "summary-chart-panel" in html and "summary-stock" in html and "净值曲线" in html
     assert "最大回撤" in html and "按票汇总" in html and "月度已实现盈亏" in html
+    assert "每日收益热力图" in html and "summary-heat-stats" in html and "summary-stock-cols" in html
+    assert html.count('class="ss-row"') == 3 and "买 3 · 卖 2" in html
     png = asyncio.run(render_html(html, width=SUMMARY_WIDTH, label="模拟盘汇总"))
     _save_evidence("extras", "paper-summary", png, min_w=round(SUMMARY_WIDTH * 1.5), min_h=600)

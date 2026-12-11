@@ -1,4 +1,4 @@
-"""模拟盘汇总页：净值曲线 + 月度盈亏 + 按票汇总表，风格沿用买卖点页模板。
+"""模拟盘汇总页：左栏净值/日收益/月度盈亏，右栏双列按票汇总。
 
 净值与基准都按各自首值归一化成百分比，几何只依赖 ``render/charts`` 的
 纯计算件；最大回撤区间用竖向色带标在净值曲线上。
@@ -7,19 +7,33 @@
 from __future__ import annotations
 
 from math import isfinite
+from datetime import date, timedelta
 from dataclasses import dataclass
 from collections.abc import Sequence
 
 from .warn_box import Failure
 from ..render.charts import Scale, ticks, bar_width, line_path, sample_indices, symmetric_limit
-from ..render.palette import UP, BLUE, DOWN, GRID, AMBER, MUTED, TEXT_SOFT, rgba
+from ..render.palette import (
+    UP,
+    BLUE,
+    DOWN,
+    GRID,
+    PAGE,
+    AMBER,
+    MUTED,
+    GRID_SOFT,
+    TEXT_SOFT,
+    mix,
+    rgba,
+)
 from ..render.extras_ui import Metric
 from ..render.templates import render_template
 
 PAGE_W = 1130
-PAD_X = 30
 PANEL_PAD = 18
-CHART_W = PAGE_W - PAD_X * 2 - PANEL_PAD * 2
+COL_GAP = 14
+LEFT_W = 596
+CHART_W = LEFT_W - PANEL_PAD * 2
 
 _PAD_L = 52.0
 _PAD_R = 12.0
@@ -42,6 +56,14 @@ class MonthBar:
 
 
 @dataclass(frozen=True, slots=True)
+class DayReturn:
+    """一个快照日的日收益率（%）；None 表示该日没有可比的前一快照。"""
+
+    day: date
+    pct: float | None
+
+
+@dataclass(frozen=True, slots=True)
 class SummaryRow:
     name: str
     code: str
@@ -52,6 +74,7 @@ class SummaryRow:
     pnl_tone: str
     ret: str
     ret_tone: str
+    trades: str = ""
 
 
 def _pct_label(value: float) -> str:
@@ -115,8 +138,9 @@ def build_equity_svg(
             f'fill="{rgba(DOWN, 0.10)}"/>'
         )
         if dd_label:
+            center = max((left + right) / 2, _PAD_L + 48)
             parts.append(
-                f'<text x="{(left + right) / 2:.1f}" y="{_PAD_T + 13:.1f}" font-size="11" fill="{DOWN}" '
+                f'<text x="{center:.1f}" y="{_PAD_T + 30:.1f}" font-size="11" fill="{DOWN}" '
                 f'text-anchor="middle">{dd_label}</text>'
             )
     xs = [x_of(index) for index in range(count)]
@@ -133,8 +157,14 @@ def build_equity_svg(
     if last_y is not None:
         parts.append(f'<circle cx="{last_x:.1f}" cy="{last_y:.1f}" r="3" fill="{BLUE}"/>')
     for index in sample_indices(count, 6):
+        anchor = "start" if index == 0 else "end" if index == count - 1 else "middle"
+        label_x = x_of(index)
+        if index == 0:
+            label_x = _PAD_L
+        elif index == count - 1:
+            label_x = width - _PAD_R
         parts.append(
-            f'<text x="{x_of(index):.1f}" y="{height - 7:.1f}" font-size="11" fill="{MUTED}" text-anchor="middle">'
+            f'<text x="{label_x:.1f}" y="{height - 7:.1f}" font-size="11" fill="{MUTED}" text-anchor="{anchor}">'
             f"{equity[index].day}</text>"
         )
     parts.append("</svg>")
@@ -194,6 +224,71 @@ def build_monthly_bars_svg(bars: Sequence[MonthBar], *, width: float = CHART_W, 
     return "".join(parts)
 
 
+_HEAT_GAP = 4.0
+_HEAT_TOP = 18.0
+_HEAT_ROWS = 5
+
+
+def _heat_color(pct: float | None, cap: float) -> str:
+    if pct is None or not isfinite(pct):
+        return GRID_SOFT
+    if abs(pct) < 0.005:
+        return GRID
+    share = min(abs(pct) / cap, 1.0) if cap > 0 else 0.0
+    return mix(UP if pct > 0 else DOWN, PAGE, 0.16 + 0.72 * share)
+
+
+def build_daily_heatmap_svg(points: Sequence[DayReturn], *, width: float = CHART_W, height: float = 148.0) -> str:
+    """日收益热力图：工作日为行、周为列，红涨绿跌，颜色深浅按幅度归一。"""
+    if not points:
+        return ""
+    first = min(point.day for point in points)
+    last = max(point.day for point in points)
+    start = first - timedelta(days=first.weekday())
+    weeks = max((last - start).days // 7 + 1, 1)
+    values = [abs(point.pct) for point in points if point.pct is not None and isfinite(point.pct)]
+    cap = max(values) if values else 0.0
+    cell = min(
+        (width - _HEAT_GAP * (weeks - 1)) / weeks,
+        (height - _HEAT_TOP - _HEAT_GAP * (_HEAT_ROWS - 1)) / _HEAT_ROWS,
+    )
+    cell = max(cell, 4.0)
+    grid_w = cell * weeks + _HEAT_GAP * (weeks - 1)
+    x0 = (width - grid_w) / 2
+
+    def x_of(column: int) -> float:
+        return x0 + column * (cell + _HEAT_GAP)
+
+    parts: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width:.0f}" height="{height:.0f}" '
+        f'viewBox="0 0 {width:.0f} {height:.0f}">'
+    ]
+    by_day = {point.day: point.pct for point in points}
+    for index in range(weeks):
+        monday = start + timedelta(days=index * 7)
+        for row in range(_HEAT_ROWS):
+            day = monday + timedelta(days=row)
+            if day > last:
+                continue
+            y = _HEAT_TOP + row * (cell + _HEAT_GAP)
+            parts.append(
+                f'<rect x="{x_of(index):.1f}" y="{y:.1f}" width="{cell:.1f}" height="{cell:.1f}" '
+                f'rx="2" fill="{_heat_color(by_day.get(day), cap)}"/>'
+            )
+    labelled = -3
+    for point in sorted(points, key=lambda item: item.day):
+        column = (point.day - start).days // 7
+        if point.day.day > 7 or column - labelled < 3:
+            continue
+        labelled = column
+        parts.append(
+            f'<text x="{x_of(column):.1f}" y="{_HEAT_TOP - 5:.1f}" font-size="10.5" fill="{MUTED}">'
+            f"{point.day.month:02d}月</text>"
+        )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
 def build_papertrade_summary_html(
     *,
     eyebrow: str,
@@ -205,6 +300,9 @@ def build_papertrade_summary_html(
     equity_svg: str,
     equity_caption: str,
     monthly_svg: str,
+    heatmap_svg: str = "",
+    heatmap_stats: Sequence[Metric] = (),
+    heatmap_caption: str = "",
     stock_rows: Sequence[SummaryRow] = (),
     stocks_title: str = "",
     note: str = "",
@@ -213,10 +311,14 @@ def build_papertrade_summary_html(
     footer: str,
 ) -> str:
     lines = [f"{item.label}：{item.reason}" for item in failures]
+    rows = list(stock_rows)
+    half = (len(rows) + 1) // 2
     return render_template(
         "paper_summary.html",
         width=PAGE_W,
         panel_pad=PANEL_PAD,
+        left_w=LEFT_W,
+        col_gap=COL_GAP,
         eyebrow=eyebrow,
         title=title,
         subtitle=subtitle,
@@ -226,7 +328,11 @@ def build_papertrade_summary_html(
         equity_svg=equity_svg,
         equity_caption=equity_caption,
         monthly_svg=monthly_svg,
-        stock_rows=stock_rows,
+        heatmap_svg=heatmap_svg,
+        heatmap_stats=heatmap_stats,
+        heatmap_caption=heatmap_caption,
+        stock_cols=(rows[:half], rows[half:]) if rows else (),
+        stock_rows=rows,
         stocks_title=stocks_title,
         note=note,
         warn_title=warn_title,
