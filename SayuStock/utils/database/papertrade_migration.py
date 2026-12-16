@@ -26,7 +26,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Tuple, Optional
+from typing import Any, Dict, List, Tuple, Optional, TypedDict
 from datetime import date, datetime
 
 from sqlalchemy import text
@@ -454,6 +454,15 @@ async def run_papertrade_v2_migration() -> Optional[str]:
         return None
 
 
+class SellPnlFix(TypedDict):
+    trade_id: int
+    account_id: int
+    stock_code: str
+    stock_name: str
+    old_pnl: float
+    new_pnl: float
+
+
 def _empty_heal() -> Dict[str, Any]:
     return {
         "orphans": [],
@@ -461,6 +470,7 @@ def _empty_heal() -> Dict[str, Any]:
         "broadcast_filled": 0,
         "cash_restated": [],
         "positions_plan_healed": 0,
+        "sell_pnl_healed": [],
     }
 
 
@@ -673,16 +683,123 @@ async def heal_orphan_ledger() -> Dict[str, Any]:
             out["positions_plan_healed"] = await _heal_positions_plan(
                 session, can_trade_snap=can_trade_snap, can_decision_ind=can_decision_ind
             )
+        if can_cash:
+            out["sell_pnl_healed"] = await _heal_zero_sell_pnl(session)
         await session.commit()
-    if out["orphans"] or out["broadcast_filled"] or out["cash_restated"] or out["positions_plan_healed"] > 0:
+    if (
+        out["orphans"]
+        or out["broadcast_filled"]
+        or out["cash_restated"]
+        or out["positions_plan_healed"] > 0
+        or out["sell_pnl_healed"]
+    ):
         codes = [f"{o['stock_code']}×{o['qty']}" for o in out["orphans"]]
         logger.warning(
             f"{_HEAL_LOG} 幽灵仓 {len(out['orphans'])} 只 {codes}；"
             f"现金更正 {len(out['cash_restated'])} 盘；"
             f"快照改 {out['snapshots_updated']} 行；播报补 {out['broadcast_filled']} 条；"
-            f"持仓止损自愈 {out['positions_plan_healed']} 只"
+            f"持仓止损自愈 {out['positions_plan_healed']} 只；"
+            f"零盈亏卖出回补 {len(out['sell_pnl_healed'])} 笔"
         )
     return out
+
+
+async def _heal_zero_sell_pnl(session: AsyncSession) -> List[SellPnlFix]:
+    """按流水时序回放，回补历史上被误记为 0 的卖出 realized_pnl，并同步账户 principal。"""
+    if not (
+        await _has_column(session, "sayupapertrade", "stock_code")
+        and await _has_column(session, "sayupapertrade", "price")
+        and await _has_column(session, "sayupapertrade", "qty")
+        and await _has_column(session, _ACCOUNT_TABLE, "initial_cash")
+    ):
+        return []
+
+    has_name = await _has_column(session, "sayupapertrade", "stock_name")
+    has_principal = await _has_column(session, _ACCOUNT_TABLE, "principal")
+    name_col = "stock_name" if has_name else "''"
+    principal_col = "principal" if has_principal else "0.0"
+
+    acc_rows = (
+        await session.execute(text(f"SELECT id, initial_cash, {principal_col} AS principal FROM {_ACCOUNT_TABLE}"))
+    ).all()
+    trade_rows = (
+        await session.execute(
+            text(
+                f"SELECT id, account_id, stock_code, {name_col} AS stock_name, "
+                "side, price, qty, fee, realized_pnl "
+                "FROM sayupapertrade WHERE account_id > 0 "
+                "ORDER BY executed_at ASC, id ASC"
+            )
+        )
+    ).all()
+
+    by_acc: Dict[int, List[Any]] = {}
+    for row in trade_rows:
+        by_acc.setdefault(int(row[1]), []).append(row)
+
+    from ...stock_papertrade.matcher import calc_realized_pnl, apply_fill_qty_cost
+
+    fixes: List[SellPnlFix] = []
+    for acc_row in acc_rows:
+        aid = int(acc_row[0])
+        initial_cash = _as_float(acc_row[1])
+        stored_principal = _as_float(acc_row[2])
+        rows = by_acc[aid] if aid in by_acc else []
+        if not rows:
+            continue
+
+        pos: Dict[str, Tuple[int, float]] = {}
+        sell_pnl_sum: float = 0.0
+        acc_fixed: int = 0
+        for row in rows:
+            tid = int(row[0])
+            code = str(row[2] or "")
+            name = str(row[3] or "")
+            side_lc = str(row[4] or "").strip().lower()
+            price = _as_float(row[5])
+            qty = _as_int(row[6])
+            fee = _as_float(row[7])
+            stored_pnl = _as_float(row[8])
+            old_qty, old_avg = pos[code] if code in pos else (0, 0.0)
+
+            if side_lc == "buy":
+                pos[code] = apply_fill_qty_cost(old_qty, old_avg, "buy", qty, price, fee)
+                continue
+            if side_lc != "sell":
+                continue
+
+            has_basis = old_qty >= qty and qty > 0 and old_avg > 0
+            calc_pnl = round(calc_realized_pnl(old_avg, qty, price, fee), 4) if has_basis else 0.0
+            pos[code] = apply_fill_qty_cost(old_qty, old_avg, "sell", qty, price, fee)
+
+            if abs(stored_pnl) < 1e-6 and has_basis and abs(calc_pnl) > 0.01:
+                await session.execute(
+                    text("UPDATE sayupapertrade SET realized_pnl = :pnl WHERE id = :tid"),
+                    {"pnl": calc_pnl, "tid": tid},
+                )
+                fixes.append(
+                    SellPnlFix(
+                        trade_id=tid,
+                        account_id=aid,
+                        stock_code=code,
+                        stock_name=name,
+                        old_pnl=0.0,
+                        new_pnl=calc_pnl,
+                    )
+                )
+                sell_pnl_sum += calc_pnl
+                acc_fixed += 1
+            else:
+                sell_pnl_sum += stored_pnl
+
+        if acc_fixed > 0 and has_principal:
+            new_principal = round(initial_cash + sell_pnl_sum, 4)
+            if abs(new_principal - stored_principal) > 0.01:
+                await session.execute(
+                    text(f"UPDATE {_ACCOUNT_TABLE} SET principal = :principal WHERE id = :id"),
+                    {"principal": new_principal, "id": aid},
+                )
+    return fixes
 
 
 async def _heal_positions_plan(

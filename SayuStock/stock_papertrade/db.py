@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from gsuid_core.models import Event
 from gsuid_core.utils.database.base_models import with_session
 
-from .matcher import apply_fill_qty_cost, cash_delta_for_fill
+from .matcher import calc_realized_pnl, apply_fill_qty_cost, cash_delta_for_fill
 from .strategy import resolve_plan_prices, parse_llm_json_object
 from ..utils.database.papertrade_models import (
     DEFAULT_STRATEGY_ID,
@@ -725,6 +725,14 @@ class PaperTradeRepo:
         if side == "sell" and old_qty < qty:
             raise ValueError(f"持仓不足：{stock_code} 持仓 {old_qty} 股，卖出 {qty} 股；已拒绝落库")
 
+        # 卖出盈亏由账本按持仓均价权威计算，避免调用方漏传或传 0 导致账本与播报失真
+        if side == "sell":
+            effective_pnl: float = (
+                round(calc_realized_pnl(old_avg, qty, price, fee), 4) if old_avg > 0 else realized_pnl
+            )
+        else:
+            effective_pnl = 0.0
+
         now = datetime.now()
         trade = SayuPaperTrade(
             account_id=account_id,
@@ -738,7 +746,7 @@ class PaperTradeRepo:
             qty=qty,
             amount=amount,
             fee=fee,
-            realized_pnl=realized_pnl,
+            realized_pnl=effective_pnl,
             reason=reason,
             snapshot=snapshot,
             decided_at=now,
@@ -750,7 +758,7 @@ class PaperTradeRepo:
 
         acc.cash += cash_delta_for_fill(side, amount, fee)
         if side == "sell":
-            acc.principal += realized_pnl
+            acc.principal += effective_pnl
         acc.last_decided_at = now
         session.add(acc)
 

@@ -1068,7 +1068,8 @@ async def papertrade_trade_insert(
                              ``principal += realized_pnl``
 
     ``realized_pnl`` 只进 principal / 卖出冒泡，**不再加进现金**（否则盈亏记两遍）。
-    调用方仍应按 ``(sell_price - avg_cost) * qty - sell_fee`` 传入，供账本与播报。
+    ``side='sell'`` 时由账本按持仓均价自动计算 ``(sell_price - avg_cost) * qty - fee``，
+    无需依赖调用方手算（传入值仅作兼容保留）。
 
     **A 股 T+1 拦截**（2026-07-01 加）：``side='sell'`` 时若该股 **今天**
     有任何买入记录，对应锁定股数即使有也不能卖。A 股 T+1 规则要求 "T 日买
@@ -1142,7 +1143,7 @@ async def papertrade_trade_insert(
             stock_name=stock_name,
             qty=qty,
             price=price,
-            realized_pnl=realized_pnl,
+            realized_pnl=result.realized_pnl,
             reason=reason,
         )
     return result.message

@@ -104,7 +104,7 @@ def test_quote_resilience_and_record_trade_risk_gate() -> None:
 
         async def _append(*_args: object, **kwargs: object) -> tuple[object, int]:
             written.append(kwargs)
-            return type("_T", (), {"id": 1})(), 500
+            return type("_T", (), {"id": 1, "realized_pnl": 0.0})(), 500
 
         ex = trade_executor.PaperTradeExecutor()
         with (

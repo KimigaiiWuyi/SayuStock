@@ -38,8 +38,15 @@ async def send_heal_ledger(bot: Bot, ev: Event) -> list[str] | None:
     orphans: list[dict[str, Any]] = list(summary["orphans"])
     cash_fix: list[dict[str, Any]] = list(summary["cash_restated"])
     healed_plans: int = int(summary["positions_plan_healed"])
+    sell_pnl_fixes: list[dict[str, Any]] = list(summary["sell_pnl_healed"])
     lines: list[str] = ["🧾 **模拟盘对账修复**"]
-    if not orphans and not cash_fix and int(summary["broadcast_filled"]) == 0 and healed_plans == 0:
+    if (
+        not orphans
+        and not cash_fix
+        and int(summary["broadcast_filled"]) == 0
+        and healed_plans == 0
+        and not sell_pnl_fixes
+    ):
         lines.append("账本已自洽：没有无流水持仓，现金与流水一致，持仓计划已同步，播报路由也无需回填。")
         return await bot.send("\n".join(lines))
     if orphans:
@@ -60,6 +67,11 @@ async def send_heal_ledger(bot: Bot, ev: Event) -> list[str] | None:
         lines.append(f"已回写净值快照 {summary['snapshots_updated']} 行。")
     if healed_plans > 0:
         lines.append(f"自愈持仓止损计划：{healed_plans} 只（已从历史流水/决策补齐）。")
+    if sell_pnl_fixes:
+        lines.append(f"回补零盈亏卖出记录 {len(sell_pnl_fixes)} 笔（并同步账户本金）：")
+        for sf in sell_pnl_fixes:
+            label = f"{sf['stock_name']}({sf['stock_code']})" if sf["stock_name"] else str(sf["stock_code"])
+            lines.append(f"  · 盘#{sf['account_id']} 流水#{sf['trade_id']} {label}：+¥0 → ¥{sf['new_pnl']:+,.2f}")
     lines.append(f"播报目标补全 ws_bot_id/bot_self_id：{summary['broadcast_filled']} 条。")
     return await bot.send("\n".join(lines))
 

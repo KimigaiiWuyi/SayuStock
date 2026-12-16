@@ -567,16 +567,18 @@ def test_plan_persistence_and_atomic_write(tmp_path: Path) -> None:
             record_calls.append(kwargs)
             res = AsyncMock()
             res.ok = True
+            res.realized_pnl = 4389.69 if kwargs["side"] == "sell" else 0.0
             res.message = "ok"
             return res
 
     plan_json = '{"plan_stop_price": 83.36, "plan_stop_pct": -0.055, "plan_thesis": "白电龙头底仓"}'
+    broadcast_mock = AsyncMock()
     with (
         patch.object(ai_tools, "_write_account", AsyncMock(return_value=(fake_acc, ""))),
         patch.object(ai_tools, "_deny_write", AsyncMock(return_value="")),
         patch.object(ai_tools, "_gate_entry", AsyncMock(return_value="")),
         patch.object(trade_executor, "get_executor", return_value=_FakeExecutor()),
-        patch.object(ai_tools.broadcast, "broadcast_fill", AsyncMock()),
+        patch.object(ai_tools.broadcast, "broadcast_fill", broadcast_mock),
     ):
         asyncio.run(
             ai_tools.papertrade_trade_insert(
@@ -593,8 +595,25 @@ def test_plan_persistence_and_atomic_write(tmp_path: Path) -> None:
                 snapshot="",
             )
         )
+        # 卖出即使调用方传 realized_pnl=0.0，播报也必须取账本返回的权威盈亏
+        asyncio.run(
+            ai_tools.papertrade_trade_insert(
+                ctx=AsyncMock(),
+                stock_code="000333",
+                stock_name="美的集团",
+                secid="0.000333",
+                side="sell",
+                price=92.84,
+                qty=500,
+                amount=46420.0,
+                fee=34.815,
+                realized_pnl=0.0,
+                reason="触发原止损",
+            )
+        )
     parsed_snap = json.loads(str(record_calls[0]["snapshot"]))
     assert parsed_snap["plan_thesis"] == "白电龙头底仓" and abs(float(parsed_snap["plan_stop_pct"]) + 0.055) < 1e-4
+    assert abs(float(broadcast_mock.await_args_list[1].kwargs["realized_pnl"]) - 4389.69) < 1e-4
 
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path.as_posix()}/pt_plan.db")
     maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
@@ -678,6 +697,25 @@ def test_plan_persistence_and_atomic_write(tmp_path: Path) -> None:
                     )
                 ).first()
             assert pos_updated is not None and audit_id > 0
+            sell_trade, rem_qty = await db.PaperTradeRepo.append_with_cash_update(
+                acc_id,
+                stock_code="000333",
+                stock_name="美的集团",
+                secid="0.000333",
+                side="sell",
+                price=92.84,
+                qty=500,
+                amount=46420.0,
+                fee=34.815,
+                realized_pnl=0.0,
+            )
+            async with maker() as s:
+                acc_principal = (
+                    await s.execute(text("SELECT principal FROM sayupaperaccount WHERE id = :a"), {"a": acc_id})
+                ).scalar()
+            expected_sell_pnl = round((92.84 - 88.22) * 500 - 34.815, 4)
+            assert rem_qty == 0 and abs(sell_trade.realized_pnl - expected_sell_pnl) < 1e-4
+            assert abs(float(acc_principal or 0.0) - (1000000.0 + expected_sell_pnl)) < 1e-4
             return row_buy, row_rev, row_audit
         finally:
             base_models.async_maker = orig_maker
@@ -880,6 +918,7 @@ def test_v2_migration_and_orphan_ledger_heal(tmp_path: Path) -> None:
         "ALTER TABLE sayupaperposition ADD COLUMN plan_stop_pct REAL",
         "ALTER TABLE sayupaperposition ADD COLUMN plan_take_price REAL",
         "ALTER TABLE sayupaperposition ADD COLUMN plan_thesis TEXT",
+        "ALTER TABLE sayupapertrade ADD COLUMN stock_name TEXT DEFAULT ''",
         "ALTER TABLE sayupapertrade ADD COLUMN side TEXT DEFAULT 'buy'",
         "ALTER TABLE sayupapertrade ADD COLUMN qty INTEGER DEFAULT 0",
         "ALTER TABLE sayupapertrade ADD COLUMN price REAL DEFAULT 0",
@@ -985,8 +1024,10 @@ def test_v2_migration_and_orphan_ledger_heal(tmp_path: Path) -> None:
                 (
                     await s.execute(
                         text(
-                            "INSERT INTO sayupaperaccount (group_id, bot_id, created_at, cash, initial_cash) "
-                            "VALUES ('222', 'onebot', '2025-01-01 09:00:00', 1000000.0, 1000000.0) RETURNING id"
+                            "INSERT INTO sayupaperaccount "
+                            "(group_id, bot_id, created_at, cash, initial_cash, principal) "
+                            "VALUES ('222', 'onebot', '2025-01-01 09:00:00', 1004389.68875, 1000000.0, 1000000.0) "
+                            "RETURNING id"
                         )
                     )
                 ).scalar()
@@ -1022,14 +1063,17 @@ def test_v2_migration_and_orphan_ledger_heal(tmp_path: Path) -> None:
             )
             await s.execute(
                 text(
-                    "INSERT INTO sayupapertrade (account_id, group_id, bot_id, stock_code, side, qty, price, "
-                    "amount, fee, realized_pnl, executed_at, snapshot) VALUES "
-                    "(:a,'111','onebot','000333','buy',500,88.21,44105.0,5.0,0.0,'2026-07-01 10:00:00',:snap),"
-                    "(:a,'111','onebot','600519','buy',100,1600.0,160000.0,5.0,0.0,'2026-07-01 10:00:00',''),"
-                    "(:a,'111','onebot','000001','buy',100,100.0,10000.0,5.0,0.0,'2026-07-01 10:00:00',''),"
-                    "(:a,'111','onebot','000001','sell',100,110.0,11000.0,10.0,990.0,'2026-07-02 10:00:00','')"
+                    "INSERT INTO sayupapertrade (account_id, group_id, bot_id, stock_code, stock_name, side, qty, "
+                    "price, amount, fee, realized_pnl, executed_at, snapshot) VALUES "
+                    "(:a,'111','onebot','000333','美的','buy',500,88.21,44105.0,5.0,0.0,'2026-07-01 10:00:00',:snap),"
+                    "(:a,'111','onebot','600519','茅台','buy',100,1600.0,160000.0,5.0,0.0,'2026-07-01 10:00:00',''),"
+                    "(:a,'111','onebot','000001','平安','buy',100,100.0,10000.0,5.0,0.0,'2026-07-01 10:00:00',''),"
+                    "(:a,'111','onebot','000001','平安','sell',100,110.0,11000.0,10.0,990.0,'2026-07-02 10:00:00',''),"
+                    "(:a2,'222','onebot','000333','美的','buy',500,83.97,41985.0,"
+                    "10.49625,0.0,'2026-07-22 13:02:38',''),"
+                    "(:a2,'222','onebot','000333','美的','sell',500,92.84,46420.0,34.815,0.0,'2026-12-16 10:04:43','')"
                 ),
-                {"a": acc, "snap": snap_midea},
+                {"a": acc, "a2": acc2, "snap": snap_midea},
             )
             await s.execute(
                 text(
@@ -1075,7 +1119,21 @@ def test_v2_migration_and_orphan_ledger_heal(tmp_path: Path) -> None:
         assert first["cash_restated"] and second["cash_restated"] == []
         assert first["positions_plan_healed"] == 2 and second["positions_plan_healed"] == 0
         assert first["broadcast_filled"] == 2 and second["broadcast_filled"] == 0
+        assert len(first["sell_pnl_healed"]) == 1 and second["sell_pnl_healed"] == []
+        assert first["sell_pnl_healed"][0]["stock_code"] == "000333"
+        assert abs(float(first["sell_pnl_healed"][0]["new_pnl"]) - 4389.6888) < 0.001
         async with maker() as s:
+            acc2_p = (
+                await s.execute(text("SELECT principal FROM sayupaperaccount WHERE id = :a"), {"a": acc2})
+            ).scalar()
+            acc1_sell = (
+                await s.execute(
+                    text("SELECT realized_pnl FROM sayupapertrade WHERE account_id = :a AND side = 'sell'"),
+                    {"a": acc},
+                )
+            ).scalar()
+            assert abs(float(acc2_p or 0.0) - 1004389.6888) < 0.001
+            assert abs(float(acc1_sell or 0.0) - 990.0) < 0.001
             codes = [
                 str(r[0])
                 for r in (await s.execute(text("SELECT stock_code FROM sayupaperposition ORDER BY stock_code"))).all()

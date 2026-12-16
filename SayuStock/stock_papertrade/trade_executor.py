@@ -40,6 +40,7 @@ class RecordResult:
     trade_id: int = 0
     cash_delta: float = 0.0
     position_qty: int = 0
+    realized_pnl: float = 0.0
     message: str = ""
 
 
@@ -300,17 +301,21 @@ class PaperTradeExecutor(TradeExecutor):
             return RecordResult(ok=False, message=f"⚠️ trade_insert 失败: {e}")
 
         cash_delta: float = cash_delta_for_fill(side, amount, fee)
+        actual_pnl: float = float(t.realized_pnl)
         if side == "buy":
             formula: str = "buy: cash -= amount+fee；持仓已随成交写入"
+            pnl_part: str = ""
         else:
             formula = "sell: cash += amount-fee，principal += realized_pnl；持仓已随成交更新"
+            pnl_part = f"  realized_pnl={actual_pnl:+,.2f}"
         return RecordResult(
             ok=True,
             trade_id=t.id,
             cash_delta=cash_delta,
             position_qty=pos_qty,
+            realized_pnl=actual_pnl,
             message=(
-                f"ok trade_id={t.id}  cash_delta={cash_delta:+,.2f}  "
+                f"ok trade_id={t.id}  cash_delta={cash_delta:+,.2f}{pnl_part}  "
                 f"position_qty={pos_qty}  ({formula}；不必再调 position_upsert 改股数)"
             ),
         )
