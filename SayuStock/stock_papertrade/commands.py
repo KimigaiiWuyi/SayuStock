@@ -138,7 +138,8 @@ async def _setup_papertrade_kanban_trees(ev: Event, account: SayuPaperAccount) -
     except Exception as e:
         raise RuntimeError(f"Kanban init 树创建失败: {type(e).__name__}: {e}") from e
 
-    # ─── 2) Kanban period 树（4 子任务：decision/snapshot/monthly_report/pool_refresh） ───
+    # ─── 2) Kanban period 树（3 子任务：decision/snapshot/monthly_report） ───
+    # 候选池轮换已收归决策代理内部按宏观档位统一调用，不再另挂独立 pool_refresh 定时任务。
     period_root_id: str | None = None
     try:
         subtasks: list[dict] = [
@@ -167,18 +168,6 @@ async def _setup_papertrade_kanban_trees(ev: Event, account: SayuPaperAccount) -
                 "description": f"月初为模拟盘「{account.name}」出复盘报告（月收益 / 胜率 / 最大回撤）",
                 "agent_profile": "papertrade_reporter_agent",
                 "recurring_trigger": "cron:0 9 1 * *",
-            },
-            {
-                "description": (
-                    f"候选池轮换（模拟盘「{account.name}」，独立于 decision，每 2 小时跑一次）：\n"
-                    "直接调 papertrade_candidate_refresh() 做一次轮换"
-                    "（淘汰最旧 auto + 补蓝筹底仓 + 按本盘策略配置的来源补充），"
-                    "再 papertrade_agent_pool_list 看轮换后的池;\n"
-                    "**本轮仅做轮换，不调任何撮合/流水/持仓/决策工具，不做 buy/sell 判断**。"
-                ),
-                "agent_profile": "papertrade_pool_refresh_agent",
-                # 10:15 / 14:15：均落在交易时段内，避开午休（原 12:30 在午休且不可靠）。
-                "recurring_trigger": "cron:15 10,14 * * 1-5",
             },
         ]
         period_root, _ = await create_kanban_tree(

@@ -73,7 +73,7 @@ WebConsole：`SayuPaper*Admin` 注册到管理后台。
 - SQLite 的表级 `UNIQUE (group_id, bot_id)` 是 `sqlite_autoindex_*`，**DROP INDEX 删不掉**，
   只能读 DDL → 正则剥掉约束 → 建临时表 → 搬数据 → 换名（整个过程一个事务）
 - 全流程幂等；孤儿子表行跳过并告警
-- 启动时再跑 ``heal_orphan_ledger``：删幽灵仓；若现金−流水重算现金≈Σrealized_pnl，判定为旧卖出公式把盈亏加进了现金并更正；回写净值；补空的播报路由。master 也可发 ``模拟盘对账``。
+- 启动时再跑 ``heal_orphan_ledger``：删幽灵仓；若现金−流水重算现金≈Σrealized_pnl，判定为旧卖出公式把盈亏加进了现金并更正；回写净值；补空的播报路由；自愈缺失持仓计划；按流水时序回放回补历史上被误记为 0 的卖出 ``realized_pnl`` 并同步账户 ``principal``。master 也可发 ``模拟盘对账``。
 
 ### 假期脏成交自愈（`stock_papertrade/holiday_heal.py`）
 
@@ -112,8 +112,7 @@ WebConsole：`SayuPaper*Admin` 注册到管理后台。
 3. 裸 `text()` 查询回来的 datetime 列是**字符串**；解析失败必须跳过该行并
    `logger.error`，**绝不能兜底 `now()`**——那会把每笔历史成交标成"今天"，
    然后把整个账本当脏数据删光
-4. `principal` = 期初 + Σrealized_pnl，`heal_orphan_ledger` **不管**这一列，
-   只有本模块会改它
+4. `principal` = 期初 + Σrealized_pnl；日常由 `append_with_cash_update` 权威计算累加，启动自愈 `heal_orphan_ledger` 仅在回补历史零盈亏卖出记录时同步它，假期删流水重算由本模块维护
 
 ## 6.4 用户命令
 
@@ -165,7 +164,9 @@ fullmatch）。带参命令若也想支持裸发（给用法提示），必须**
 | `refresh_daily_calendar` / `refresh_intraday` | 是 | `on_core_start` 启动钩子 |
 
 `__init__.py` 注册的 **recurring gate 一律挂 async 版**：非交易日不进
-decision / pool / snapshot。gate 抛异常框架是 fail-open（等于放行交易），
+decision / snapshot；独立的 `papertrade_pool_refresh_agent` 周期任务已收归决策代理内部按
+宏观档位统一触发，其 recurring gate 固定返回 `False`（老盘旧 Kanban 子任务重启即零成本拦停，
+新建/重建心跳树不再创建该子任务）。gate 抛异常框架是 fail-open（等于放行交易），
 所以 async 判定位**自己**吞掉探测失败、不向上抛。
 
 ⚠️ 开盘 3 分钟内（09:30-09:33 / 13:00-13:03）**不**拿分时判休市——首根分时
@@ -178,15 +179,17 @@ decision / pool / snapshot。gate 抛异常框架是 fail-open（等于放行交
 ## 6.6 决策与撮合流水线
 
 ```
-宏观定档（macro_event_list + 宏观三问 → 进攻/中性/防御，决定仓位上限）
-      → 候选池 → 行情(quote_service / Port)
-      → 指标(indicators)
-      → 财报/新闻(可选工具)
+账户与持仓核对 + 宏观定档（macro_event_list + 宏观三问 → 进攻/中性/防御，决定仓位上限）
+      → 先审持仓卖出/止损/止盈 → 再带 macro_regime 调 papertrade_candidate_refresh
+        （宽拉先滤 ST/退市/停牌/涨跌停 + 回填 stock_name + 按 account_id 隔离的
+         淘汰/24h刚卖/6h连续低分hold 三重冷却 + 两层防空池兜底）
+      → 行情(quote_service / Port) → 指标(indicators) → 财报/新闻(按需)
       → strategy 评分 (-1~+1) + 风控门 + **宏观硬闸**（多因子 buy 须带 macro_regime/macro_note；
         表内有 severity≥4 risk_off 事件时不得标进攻）
       → matcher / trade_executor
-      → db **同一 session** 写流水+现金+持仓（禁止 LLM 并行 upsert 改股数）
-      → 系统侧成交冒泡（非 agent 闲聊；流水失败则不播报、不建仓）
+      → db **同一 session** 写流水+现金+持仓（sell 侧 realized_pnl 由账本按 old_avg 权威计算，
+        忽略调用方传 0 或手算偏差；禁止 LLM 并行 upsert 改股数）
+      → 系统侧成交冒泡（取 RecordResult.realized_pnl；流水失败则不播报、不建仓）
 ```
 
 宏观层的代码在 `stock_macro/`（不在本包）：`SayuMacroEvent` 全局表 + `macro_event_*` 工具 +

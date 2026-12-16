@@ -931,6 +931,30 @@ class PaperTradeRepo:
 
     @classmethod
     @with_session
+    async def recent_sold_codes(
+        cls,
+        session: AsyncSession,
+        account_id: int,
+        *,
+        since: datetime,
+    ) -> set[str]:
+        """返回本盘在 ``since`` 之后有卖出成交的股票代码集合（严格按 account_id 隔离）。"""
+        stmt = (
+            select(col(SayuPaperTrade.stock_code))
+            .where(
+                and_(
+                    col(SayuPaperTrade.account_id) == account_id,
+                    col(SayuPaperTrade.side) == "sell",
+                    col(SayuPaperTrade.executed_at) >= since,
+                )
+            )
+            .distinct()
+        )
+        result = await session.execute(stmt)
+        return {str(row[0]) for row in result.all() if row[0]}
+
+    @classmethod
+    @with_session
     async def aggregate_pnl(
         cls,
         session: AsyncSession,
@@ -1026,6 +1050,48 @@ class PaperDecisionRepo:
             stmt = stmt.where(col(SayuPaperDecision.stock_code) == stock_code)
         result = await session.execute(stmt)
         return list(result.scalars().all())
+
+    @classmethod
+    @with_session
+    async def recent_rejected_hold_codes(
+        cls,
+        session: AsyncSession,
+        account_id: int,
+        *,
+        since: datetime,
+        min_holds: int = 2,
+        max_score: float = 0.15,
+        scan_limit: int = 250,
+    ) -> set[str]:
+        """返回本盘在 ``since`` 之后连续低分 hold 达到阈值的代码集合（按 account_id 隔离）。"""
+        # 倒序按主键截断扫描窗口，避免 created_at 无索引时在历史大表上全表扫描
+        stmt = (
+            select(
+                col(SayuPaperDecision.stock_code),
+                col(SayuPaperDecision.action),
+                col(SayuPaperDecision.score),
+                col(SayuPaperDecision.created_at),
+            )
+            .where(col(SayuPaperDecision.account_id) == account_id)
+            .order_by(col(SayuPaperDecision.id).desc())
+            .limit(scan_limit)
+        )
+        rows = (await session.execute(stmt)).all()
+        streaks: Dict[str, tuple[int, float]] = {}
+        for code_raw, action_raw, score_raw, created_at in reversed(rows):
+            if created_at is None or created_at < since:
+                continue
+            code = str(code_raw or "").strip()
+            if not code:
+                continue
+            action = str(action_raw or "").strip().lower()
+            score = float(score_raw) if score_raw is not None else 0.0
+            if action == "hold":
+                prev_cnt = streaks[code][0] if code in streaks else 0
+                streaks[code] = (prev_cnt + 1, score)
+            else:
+                streaks.pop(code, None)
+        return {code for code, (cnt, last_score) in streaks.items() if cnt >= min_holds and last_score < max_score}
 
 
 # ============================================================

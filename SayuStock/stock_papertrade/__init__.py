@@ -99,6 +99,11 @@ def _register_papertrade_kb() -> None:
 _register_papertrade_kb()
 
 
+async def _disable_pool_refresh_cron() -> bool:
+    """独立刷池 cron 已收归决策代理，老盘旧 Kanban 子任务由 gate 零成本拦停。"""
+    return False
+
+
 # ── 周期触发前置门（recurring gate）注册 ─────────────────────────
 def _register_recurring_gates() -> None:
     """把 A 股交易日历注册为 Kanban 周期触发的前置门。
@@ -108,7 +113,8 @@ def _register_recurring_gates() -> None:
     "今天不开盘"再睡回去，周六一天白烧十几次 token）。
 
     gate 按 agent_profile 注册：
-      - decision / pool_refresh → 交易日 + 交易时段（9:30-11:30 / 13:00-15:00）
+      - decision → 交易日 + 交易时段（9:30-11:30 / 13:00-15:00）
+      - pool_refresh → 恒返回 False（已收归决策代理，拦停老盘旧定时任务）
       - snapshot → 仅要求交易日（15:05 收盘后写快照，不在交易时段内）
       - reporter（月报）→ 不设门，任何日子都可出报告
 
@@ -128,7 +134,7 @@ def _register_recurring_gates() -> None:
 
     for s in _pt_strategies.decision_profiles():
         register_recurring_gate(s.agent_profile, should_run_papertrade_async)
-    register_recurring_gate("papertrade_pool_refresh_agent", should_run_papertrade_async)
+    register_recurring_gate("papertrade_pool_refresh_agent", _disable_pool_refresh_cron)
     register_recurring_gate("papertrade_snapshot_agent", is_trading_day_async)
     logger.info("[SayuStock][PaperTrade] recurring gate 已按策略注册表挂上（async 自证版）")
 

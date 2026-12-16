@@ -18,13 +18,15 @@
 """
 
 import re
+import time
 import random
-from typing import Set, Dict, List, Tuple, Iterable, TypedDict
+from typing import Set, Dict, List, Tuple, Mapping, Iterable, TypedDict
 from datetime import datetime, timedelta
 
 from gsuid_core.logger import logger
 
 from . import db
+from .matcher import _is_st
 
 # 单路上限（build_candidate_pool 用）
 SOURCE_CAPS = {
@@ -49,8 +51,14 @@ BASE_KEEP = 5  # 池中蓝筹底仓维持只数（其余名额留给多源动量
 ROTATE_OUT_PER_REFRESH = 4  # 每轮强制淘汰最旧的几只 auto 候选（保证新陈代谢）
 AUTO_EXPIRE_HOURS = 6  # auto 扫描候选存活时长（原 3 天 → 日内轮换）
 BASE_EXPIRE_HOURS = 24  # 蓝筹底仓存活时长（更稳定，隔日重新 seed）
-# 入池前过滤：当日涨幅 ≥ 本板涨停幅度 × 此比例 视为涨停/过热，跳过
+# 入池前过滤：当日涨跌幅 ≥ 本板涨停幅度 × 此比例 视为涨停/过热或跌停封板，跳过
 OVERHEATED_GAIN_RATIO = 0.8
+# 轮换冷却时长（严格按 account_id 隔离，防止刚踢/刚卖/连续低分否决的票立刻回池）
+EVICT_COOLDOWN_HOURS = 2.0
+SOLD_COOLDOWN_HOURS = 24.0
+REJECT_HOLD_COOLDOWN_HOURS = 6.0
+REJECT_HOLD_MIN_COUNT = 2
+REJECT_HOLD_MAX_SCORE = 0.15
 
 # 财务质量筛选（高 ROE 池）——经 MarketDataPort.rank_list，无硬编码票池
 QUALITY_ROE_MIN = 12.0  # 非银行 ROE 门槛（%）
@@ -78,8 +86,32 @@ class _QualityRoeCache(TypedDict):
     codes: list[str]
 
 
-# 进程内质量池缓存（可变 dict，避免 importlib/global 重绑定踩坑）
+# 进程内质量池缓存（只存全市场去 ST 原始 ROE 排序，不含账户私有状态）
 _QUALITY_ROE_CACHE: _QualityRoeCache = {"expire_ts": 0.0, "codes": []}
+# 进程内淘汰冷却（严格按 account_id 分桶：account_id -> {stock_code: expire_ts}）
+_EVICT_COOLDOWN: Dict[int, Dict[str, float]] = {}
+
+# 宏观档位对候选源权重的乘法调节（0.0 永不打开，保证各策略源边界不被破坏）
+_REGIME_WEIGHT_MULTIPLIERS: Dict[str, Dict[str, float]] = {
+    "防御": {
+        "quality": 1.8,
+        "amount": 1.3,
+        "sector": 0.9,
+        "hotmap": 0.7,
+        "laggard": 0.7,
+        "gainer": 0.4,
+        "concept": 0.4,
+    },
+    "进攻": {
+        "sector": 1.5,
+        "concept": 1.5,
+        "hotmap": 1.3,
+        "amount": 1.2,
+        "gainer": 1.2,
+        "quality": 0.8,
+        "laggard": 0.7,
+    },
+}
 
 # 蓝筹底仓池：跨行业大盘蓝筹 / 指数成分，作为候选池的质量地基。
 # 每轮随机抽 BASE_KEEP 只补入，既保证有可交易标的又不长期锚定同一批。
@@ -137,29 +169,172 @@ def pick_base_slice(n: int) -> List[Tuple[str, str]]:
     return random.sample(list(BLUECHIP_BASE), n) if n else []
 
 
-async def filter_overheated(codes: List[str], *, gain_ratio: float = OVERHEATED_GAIN_RATIO) -> List[str]:
-    """用一次批量报价剔除涨停/过热标的（当日涨幅 ≥ 本板涨停 × gain_ratio）。
+def is_risk_warning_name(name: str | None) -> bool:
+    """判断是否为风险警示或退市整理股（ST / *ST / SST / S*ST / PT / 退）。"""
+    if _is_st(name):
+        return True
+    return "退" in (name or "")
 
-    报价缺失（change_pct=None）的不误杀，交给决策代理深度分析时再判。
+
+def is_ineligible_change(
+    code: str,
+    change_pct: float | None,
+    *,
+    gain_ratio: float = OVERHEATED_GAIN_RATIO,
+    check_overheated: bool = True,
+) -> bool:
+    """判断当日涨跌幅是否触及涨停过热或跌停封板。报价缺失时不误杀。"""
+    if change_pct is None:
+        return False
+    cap = _board_limit_pct(code) * gain_ratio
+    if change_pct <= -cap:
+        return True
+    return check_overheated and change_pct >= cap
+
+
+def is_ineligible_row(
+    code: str | None,
+    name: str | None,
+    price: float | None,
+    change_pct: float | None,
+    *,
+    check_overheated: bool = True,
+    gain_ratio: float = OVERHEATED_GAIN_RATIO,
+) -> bool:
+    """入池硬红线：非法代码、ST/退市、停牌无价、涨停过热或跌停封板一律剔除。"""
+    if not _valid_a_share_code(code):
+        return True
+    if is_risk_warning_name(name):
+        return True
+    if price is not None and price <= 0:
+        return True
+    return is_ineligible_change(
+        str(code),
+        change_pct,
+        gain_ratio=gain_ratio,
+        check_overheated=check_overheated,
+    )
+
+
+def record_evictions(
+    account_id: int,
+    codes: Iterable[str],
+    *,
+    ttl_hours: float = EVICT_COOLDOWN_HOURS,
+    now_ts: float | None = None,
+) -> None:
+    """记录本盘刚淘汰的股票代码，避免同轮或短时间内被榜首原样加回。"""
+    now = time.time() if now_ts is None else now_ts
+    expire = now + max(0.0, ttl_hours) * 3600.0
+    bucket = _EVICT_COOLDOWN.setdefault(account_id, {})
+    for code in codes:
+        if code:
+            bucket[code] = expire
+
+
+def active_eviction_cooldown(account_id: int, *, now_ts: float | None = None) -> Set[str]:
+    """返回本盘仍在淘汰冷却期内的代码集合，并顺手清理过期项。"""
+    bucket = _EVICT_COOLDOWN[account_id] if account_id in _EVICT_COOLDOWN else None
+    if not bucket:
+        return set()
+    now = time.time() if now_ts is None else now_ts
+    expired = [code for code, exp in bucket.items() if exp <= now]
+    for code in expired:
+        bucket.pop(code, None)
+    if not bucket:
+        _EVICT_COOLDOWN.pop(account_id, None)
+        return set()
+    return set(bucket)
+
+
+def clear_eviction_cooldown(account_id: int | None = None) -> None:
+    """清空淘汰冷却缓存（传 account_id 清单盘，传 None 清全部）。"""
+    if account_id is None:
+        _EVICT_COOLDOWN.clear()
+        return
+    _EVICT_COOLDOWN.pop(account_id, None)
+
+
+def adjust_source_weights_for_regime(
+    base_weights: Mapping[str, float],
+    macro_regime: str,
+) -> Dict[str, float]:
+    """按宏观档位对策略已启用的源权重做比例缩放；禁用源(0.0)永不打开。"""
+    raw = (macro_regime or "").strip()
+    low = raw.lower()
+    key = ""
+    if "防御" in raw or low == "defense":
+        key = "防御"
+    elif "进攻" in raw or low == "offense":
+        key = "进攻"
+    factors = _REGIME_WEIGHT_MULTIPLIERS[key] if key in _REGIME_WEIGHT_MULTIPLIERS else {}
+    out: Dict[str, float] = {}
+    for src in MOMENTUM_SOURCE_ORDER:
+        w = float(base_weights[src]) if src in base_weights else 1.0
+        if w <= 0.0:
+            out[src] = 0.0
+            continue
+        mult = factors[src] if src in factors else 1.0
+        out[src] = round(w * mult, 4)
+    return out
+
+
+class ScreenStats(TypedDict):
+    st_filtered: int
+    suspended: int
+    overheated: int
+
+
+async def screen_candidates(
+    codes: List[str],
+    *,
+    check_overheated: bool = True,
+    gain_ratio: float = OVERHEATED_GAIN_RATIO,
+) -> Tuple[List[str], Dict[str, str], ScreenStats]:
+    """批量报价质检：剔除 ST/退市、停牌无价、涨停过热及跌停封板，并回传证券名称。
+
+    报价缺失的不误杀；已返回名称的同步带回供入池写入，避免 ``stock_name`` 留空。
     """
+    stats: ScreenStats = {"st_filtered": 0, "suspended": 0, "overheated": 0}
     if not codes:
-        return []
+        return [], {}, stats
     from .quote_service import quote_service
 
     secids = [derive_secid(c) for c in codes]
     try:
         details = await quote_service.get_details_batch(secids)
     except Exception as e:
-        logger.debug(f"[PaperTrade] filter_overheated 批量报价失败（不过滤）: {e}")
-        return codes
+        logger.debug(f"[PaperTrade] screen_candidates 批量报价失败（不过滤）: {e}")
+        return list(codes), {}, stats
+
     out: List[str] = []
+    names: Dict[str, str] = {}
     for c in codes:
-        entry = details.get(derive_secid(c))
-        chg = entry.change_pct if entry is not None else None
-        if chg is not None and chg >= _board_limit_pct(c) * gain_ratio:
+        secid = derive_secid(c)
+        entry = details[secid] if secid in details else None
+        if entry is None:
+            out.append(c)
             continue
+        nm = (entry.name or "").strip()
+        if is_risk_warning_name(nm):
+            stats["st_filtered"] += 1
+            continue
+        if entry.price is not None and entry.price <= 0:
+            stats["suspended"] += 1
+            continue
+        if is_ineligible_change(c, entry.change_pct, gain_ratio=gain_ratio, check_overheated=check_overheated):
+            stats["overheated"] += 1
+            continue
+        if nm:
+            names[c] = nm
         out.append(c)
-    return out
+    return out, names, stats
+
+
+async def filter_overheated(codes: List[str], *, gain_ratio: float = OVERHEATED_GAIN_RATIO) -> List[str]:
+    """向后兼容入口：批量报价剔除 ST/退市、停牌及涨跌停过热标的。"""
+    kept, _, _ = await screen_candidates(codes, check_overheated=True, gain_ratio=gain_ratio)
+    return kept
 
 
 # ============================================================
@@ -215,6 +390,7 @@ async def _stocks_from_ranked_boards(
     top_boards: int = 4,
     per_board: int = 3,
     cap: int = 12,
+    check_overheated: bool = True,
 ) -> List[str]:
     """从「行业板块 / 概念板块」涨幅榜取 TOP 板块，再取各板块成分股涨幅 TOP。"""
     try:
@@ -236,48 +412,68 @@ async def _stocks_from_ranked_boards(
             bcode = str(b.code or "").strip()
             if not bcode:
                 continue
+            # 宽拉再源内滤掉 ST/涨跌停，避免前 3 只全涨停导致整路归零
+            fetch_members = max(per_board * 5, 18)
             try:
-                sub = await market.board(bcode, limit=per_board, sort_asc=False)
+                sub = await market.board(bcode, limit=fetch_members, sort_asc=False)
             except (OSError, TimeoutError, RuntimeError, ValueError, TypeError) as e:
                 logger.debug(f"[PaperTrade] 拉板块成分 {bcode} 失败: {e}")
                 continue
             if is_market_error(sub) or not sub.rows:
                 continue
-            for row in sub.rows[:per_board]:
+            picked = 0
+            for row in sub.rows:
                 c = row.code
-                if not _valid_a_share_code(c) or c in seen:
+                if c in seen or is_ineligible_row(
+                    c, row.name, row.price, row.change_pct, check_overheated=check_overheated
+                ):
                     continue
                 seen.add(c)
                 out.append(c)
+                picked += 1
                 if len(out) >= cap:
                     return out
+                if picked >= per_board:
+                    break
         return out
     except (OSError, TimeoutError, RuntimeError, ValueError, TypeError) as e:
         logger.warning(f"[PaperTrade] 板块源 {board_kind} 拉取失败: {e}")
         return []
 
 
-async def _from_sector_top_picks(top_sectors: int = 4, per_sector: int = 3) -> List[str]:
+async def _from_sector_top_picks(
+    top_sectors: int = 4,
+    per_sector: int = 3,
+    *,
+    check_overheated: bool = True,
+) -> List[str]:
     """行业板块轮动：按板块涨幅 TOP 取成分股（不再用 menu 前 20 个乱序切片）。"""
     return await _stocks_from_ranked_boards(
         "行业板块",
         top_boards=top_sectors,
         per_board=per_sector,
-        cap=SOURCE_CAPS["sector"],
+        cap=max(SOURCE_CAPS["sector"], top_sectors * per_sector),
+        check_overheated=check_overheated,
     )
 
 
-async def _from_concept_top_picks(top_concepts: int = 3, per_concept: int = 3) -> List[str]:
+async def _from_concept_top_picks(
+    top_concepts: int = 3,
+    per_concept: int = 3,
+    *,
+    check_overheated: bool = True,
+) -> List[str]:
     """概念板块轮动：题材/事件驱动候选（与行业源互补）。"""
     return await _stocks_from_ranked_boards(
         "概念板块",
         top_boards=top_concepts,
         per_board=per_concept,
-        cap=SOURCE_CAPS["concept"],
+        cap=max(SOURCE_CAPS["concept"], top_concepts * per_concept),
+        check_overheated=check_overheated,
     )
 
 
-async def _from_hotmap_top_n(n: int = 10) -> List[str]:
+async def _from_hotmap_top_n(n: int = 10, *, check_overheated: bool = True) -> List[str]:
     """大盘热股 TOP N。"""
     try:
         from ..utils.market import get_market, is_market_error
@@ -287,9 +483,8 @@ async def _from_hotmap_top_n(n: int = 10) -> List[str]:
             return []
         codes: List[str] = []
         for row in snap.rows:
-            c = row.code
-            if _valid_a_share_code(c):
-                codes.append(c)
+            if not is_ineligible_row(row.code, row.name, row.price, row.change_pct, check_overheated=check_overheated):
+                codes.append(row.code)
             if len(codes) >= n:
                 break
         return codes
@@ -302,19 +497,19 @@ async def _from_hs_a_board(
     n: int = 10,
     *,
     sort_asc: bool = False,
+    check_overheated: bool = True,
 ) -> List[str]:
     """沪深 A 涨跌幅榜（board 默认按涨跌幅排序）。"""
     try:
         from ..utils.market import get_market, is_market_error
 
-        snap = await get_market().board("沪深A", limit=max(n, 10), sort_asc=sort_asc)
+        snap = await get_market().board("沪深A", limit=max(n * 4, 50), sort_asc=sort_asc)
         if is_market_error(snap) or not snap.rows:
             return []
         codes: List[str] = []
         for row in snap.rows:
-            c = row.code
-            if _valid_a_share_code(c):
-                codes.append(c)
+            if not is_ineligible_row(row.code, row.name, row.price, row.change_pct, check_overheated=check_overheated):
+                codes.append(row.code)
             if len(codes) >= n:
                 break
         return codes
@@ -323,27 +518,27 @@ async def _from_hs_a_board(
         return []
 
 
-async def _from_market_gainers(n: int = 8) -> List[str]:
+async def _from_market_gainers(n: int = 8, *, check_overheated: bool = True) -> List[str]:
     """全市场涨幅榜（与板块源有重叠但覆盖非主题个股异动）。"""
-    return await _from_hs_a_board(n, sort_asc=False)
+    return await _from_hs_a_board(n, sort_asc=False, check_overheated=check_overheated)
 
 
-async def _from_market_laggards(n: int = 6) -> List[str]:
+async def _from_market_laggards(n: int = 6, *, check_overheated: bool = True) -> List[str]:
     """全市场跌幅榜：超跌/反转候选，打破「只扫领涨」的单一风格。"""
-    return await _from_hs_a_board(n, sort_asc=True)
+    return await _from_hs_a_board(n, sort_asc=True, check_overheated=check_overheated)
 
 
-async def _from_amount_leaders(n: int = 8) -> List[str]:
+async def _from_amount_leaders(n: int = 8, *, check_overheated: bool = True) -> List[str]:
     """成交额龙头：Port.rank_list(amount)，真 fid=成交额排序。"""
     try:
         from ..utils.market import RankBy, get_market, is_market_error
 
-        snap = await get_market().rank_list(RankBy.AMOUNT, limit=max(n, 10))
+        snap = await get_market().rank_list(RankBy.AMOUNT, limit=max(n * 4, 50))
         if is_market_error(snap):
             return []
         codes: List[str] = []
         for row in snap.rows:
-            if _valid_a_share_code(row.code):
+            if not is_ineligible_row(row.code, row.name, row.price, row.change_pct, check_overheated=check_overheated):
                 codes.append(row.code)
             if len(codes) >= n:
                 break
@@ -362,7 +557,6 @@ async def _from_quality_roe(n: int = 8) -> List[str]:
 
     榜空时降级：成交额/行业/涨幅宇宙 + ``financial_snapshot``。
     """
-    import time
     import asyncio
 
     now = time.time()
@@ -378,7 +572,7 @@ async def _from_quality_roe(n: int = 8) -> List[str]:
         snap = await get_market().rank_list(RankBy.ROE, limit=QUALITY_RANK_LIMIT)
         if not is_market_error(snap):
             for row in snap.rows:
-                if not _valid_a_share_code(row.code):
+                if is_ineligible_row(row.code, row.name, row.price, row.change_pct, check_overheated=False):
                     continue
                 roe = row.metric
                 if roe is None:

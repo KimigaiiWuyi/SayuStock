@@ -1554,37 +1554,34 @@ async def papertrade_candidate_refresh(
     target_size: int = 0,
     rotate_out: int = 0,
     batch_size: int = 0,
+    macro_regime: str = "",
 ) -> str:
-    """查询并刷新内部候选池（agent_pool）：淘汰旧标的 + 加载新鲜标的，防"锚定陷阱"。
+    """刷新当前模拟盘候选池（agent_pool）：淘汰旧标的 + 宽拉去 ST 补新鲜标的，防锚定死循环。
 
-    仅 papertrade_*_agent 可见。**每轮都应调一次**（不要再用"池 <3 才刷"的旧门槛——
-    那会让池子一旦填满就永远冻结、每轮嚼同一批）。本工具一次做完 4 件事：
+    仅 papertrade_*_agent 可见。由模拟盘决策代理在同一轮决策内按需调用（建议先审持仓与
+    宏观定档，再传 ``macro_regime`` 刷新候选池）：
 
       1. 清理已过期候选（物理删除）。
-      2. **淘汰**：删掉最旧的 ``rotate_out`` 只 auto 扫描候选（持仓 / 群友关注中的
-         标的永不淘汰）——这是"剔除股票池"。
-      3. **补蓝筹底仓**：把池中蓝筹底仓补到 ``BASE_KEEP`` 只（跨行业大盘蓝筹，
-         保证池里始终有可交易的优质标的，而非全是超买微盘 → 决策代理只能一直
-         hold → 账户永远空仓）。
-      4. **补动量标的**（多源 + 轮询交织）：行业龙头 / 概念龙头 / 热股 /
-         涨幅榜 / 跌幅榜（超跌） / 成交额龙头 / **高 ROE 质量池** / 财经快讯，
-         补到 ``target_size``；入池前批量报价**过滤涨停 / 过热**
-         （当日涨幅 ≥ 本板涨停 × 0.8）。各源**轮询**写入，避免旧逻辑
-         「sector 先塞满 → hotmap/news 永远 0」。
-
-    去重：跳过已在 持仓 / 群友关注 / 现池 中的标的。auto 候选 ``AUTO_EXPIRE_HOURS``
-    后过期、每轮再淘汰最旧几只 → 日内自然轮换；蓝筹底仓每轮随机补入不同名，
-    既保质量又不长期锚定同一批。真正 buy/sell 仍由决策代理深度分析后产出。
+      2. **淘汰**：优先淘汰已被本盘连续低分 hold 否决或刚卖出的 auto 候选，再按最旧补足
+         ``rotate_out`` 只，并写入本盘短期淘汰冷却（严格按 ``account_id`` 隔离），防止
+         刚淘汰的票立刻被榜首原样加回。
+      3. **补蓝筹底仓**：按本盘策略补足 ``BASE_KEEP`` 只蓝筹，优先避开冷却集，不足时放宽
+         冷却兜底不空池。
+      4. **宽拉多源动量 + 硬红线质检**：行业 / 概念 / 热股 / 涨幅 / 跌幅 / 成交额 / 高 ROE
+         / 快讯宽页拉取并按 ``macro_regime`` 比例调节已启用源权重（禁用源 0.0 永不打开）；
+         统一剔除 ST / *ST / 退市 / 停牌 / 涨停过热 / 跌停封板，并写入证券名称。
+      5. **两层防空池填充**：优先填入未在冷却集的新鲜标的；极端行情不足目标数时仅放宽
+         软冷却（绝不放宽 ST / 停牌 / 涨跌停硬红线）。
 
     Args:
         target_size: 轮换后候选池目标只数（0=用默认 ``POOL_TARGET_SIZE``，约 16）。
-        rotate_out: 本轮强制淘汰几只最旧 auto 候选（0=用默认 ``ROTATE_OUT_PER_REFRESH``）。
+        rotate_out: 本轮强制淘汰几只 auto 候选（0=用默认 ``ROTATE_OUT_PER_REFRESH``）。
         batch_size: 兼容旧调用；>0 时额外限制本轮动量补入上限。
+        macro_regime: 可选宏观档位（进攻 / 中性 / 防御），按档位微调已启用候选源权重。
 
     Returns:
-        JSON：{"expired": E, "evicted": [...], "base_added": [...], "added": [...],
-        "sources": {"sector","concept","hotmap","gainer","laggard","amount","quality",
-        "news","deduped","overheated"}, "pool_size_before": N, "pool_size_after": M}
+        JSON：{"account_name", "strategy_id", "macro_regime", "expired", "evicted",
+        "base_added", "added", "sources", "pool_size_before", "pool_size_after"}
     """
     from datetime import timedelta
 
@@ -1594,21 +1591,29 @@ async def papertrade_candidate_refresh(
         POOL_TARGET_SIZE,
         AUTO_EXPIRE_HOURS,
         BASE_EXPIRE_HOURS,
+        SOLD_COOLDOWN_HOURS,
+        REJECT_HOLD_MAX_SCORE,
+        REJECT_HOLD_MIN_COUNT,
         ROTATE_OUT_PER_REFRESH,
+        REJECT_HOLD_COOLDOWN_HOURS,
         derive_secid,
         _from_position,
         _from_watchlist,
         pick_base_slice,
+        record_evictions,
         _from_quality_roe,
-        filter_overheated,
+        screen_candidates,
         _from_hotmap_top_n,
         _from_amount_leaders,
         _from_market_gainers,
+        is_risk_warning_name,
         _from_market_laggards,
         _from_sector_top_picks,
         _from_concept_top_picks,
         interleave_source_pairs,
+        active_eviction_cooldown,
         _from_news_extract_tickers,
+        adjust_source_weights_for_regime,
     )
 
     acc, note = await _write_account()
@@ -1620,8 +1625,6 @@ async def papertrade_candidate_refresh(
     account_id: int = acc.id
 
     # ── 生效点 2：策略的候选池偏好 ──
-    # 优先级：LLM 显式传参 > 策略偏好 > 全局默认。LLM 传参排最前是因为它可能在
-    # 某轮明确想扩池找新标的；策略偏好排第二，全局默认兜底。
     strategy, strategy_params = _strategy_of(acc)
     pref = strategy.pool_preference(strategy_params)
 
@@ -1638,7 +1641,7 @@ async def papertrade_candidate_refresh(
     except Exception as e:
         _gslogger.debug(f"[SayuStock][PaperTrade] candidate_refresh 清过期失败: {e}")
 
-    # ── 保护集：持仓 + 群友关注（永不淘汰） ──
+    # ── 保护集：本盘持仓 + 群友关注（永不淘汰） ──
     protected: Set[str] = set()
     try:
         protected.update(await _from_position(account_id))
@@ -1649,36 +1652,69 @@ async def papertrade_candidate_refresh(
     except Exception as e:
         _gslogger.debug(f"[SayuStock][PaperTrade] candidate_refresh watchlist 保护集失败: {e}")
 
+    # ── 本盘冷却集（严格按 account_id 隔离：刚卖出 + 连续低分 hold + 近期淘汰） ──
+    recent_sold: Set[str] = set()
+    try:
+        recent_sold = await db.PaperTradeRepo.recent_sold_codes(
+            account_id, since=now - timedelta(hours=SOLD_COOLDOWN_HOURS)
+        )
+    except Exception as e:
+        _gslogger.debug(f"[SayuStock][PaperTrade] candidate_refresh recent_sold 失败: {e}")
+
+    rejected_holds: Set[str] = set()
+    try:
+        rejected_holds = await db.PaperDecisionRepo.recent_rejected_hold_codes(
+            account_id,
+            since=now - timedelta(hours=REJECT_HOLD_COOLDOWN_HOURS),
+            min_holds=REJECT_HOLD_MIN_COUNT,
+            max_score=REJECT_HOLD_MAX_SCORE,
+        )
+    except Exception as e:
+        _gslogger.debug(f"[SayuStock][PaperTrade] candidate_refresh rejected_holds 失败: {e}")
+
     entries = await db.PaperAgentPoolRepo.list_by_account(account_id)
     pool_size_before: int = len(entries)
 
-    # ── 1) 淘汰最旧的 rot 只 auto 候选（"剔除"） ──
-    autos = sorted(
-        [e for e in entries if e.added_by == "auto_refresh" and e.stock_code not in protected],
-        key=lambda e: e.created_at,
+    # ── 1) 淘汰：先清历史残留 ST 与本盘已否决/刚卖出的 auto，再按最旧补足 rot 只 ──
+    autos = [e for e in entries if e.added_by == "auto_refresh" and e.stock_code not in protected]
+    stale_st = [e for e in autos if is_risk_warning_name(e.stock_name)]
+    stale_st_codes: Set[str] = {e.stock_code for e in stale_st}
+    rest_autos = sorted(
+        [e for e in autos if e.stock_code not in stale_st_codes],
+        key=lambda e: (0 if (e.stock_code in rejected_holds or e.stock_code in recent_sold) else 1, e.created_at),
     )
+    to_evict = stale_st + rest_autos[:rot]
     evicted: list[str] = []
-    for e in autos[:rot]:
+    for e in to_evict:
         try:
             if await db.PaperAgentPoolRepo.remove(account_id, e.stock_code):
                 evicted.append(e.stock_code)
         except Exception as ex:
             _gslogger.debug(f"[SayuStock][PaperTrade] candidate_refresh 淘汰 {e.stock_code} 失败: {ex}")
 
-    # 淘汰后重算 seen（现池 + 保护集）
-    seen: Set[str] = set(await db.PaperAgentPoolRepo.list_codes(account_id)) | protected
+    if evicted:
+        record_evictions(account_id, evicted)
+
+    cooldown: Set[str] = set(evicted) | active_eviction_cooldown(account_id) | recent_sold | rejected_holds
+    # 名额按候选池自身只数算（不再把不在池里的持仓从 target_size 里扣掉）
+    pool_codes_now: Set[str] = set(await db.PaperAgentPoolRepo.list_codes(account_id))
+    hard_skip: Set[str] = pool_codes_now | protected
     base_now: int = sum(1 for e in entries if e.added_by == "base" and e.stock_code not in evicted)
 
-    # ── 2) 补蓝筹底仓到 BASE_KEEP（volume 策略关掉，避免锚高 ROE 蓝筹）──
+    # ── 2) 补蓝筹底仓到 BASE_KEEP（优先避开冷却集，不足时放宽冷却兜底） ──
     base_added: list[str] = []
-    base_slots: int = max(0, min(BASE_KEEP - base_now, tgt - len(seen)))
+    base_slots: int = max(0, min(BASE_KEEP - base_now, tgt - len(pool_codes_now)))
     if not pref.seed_bluechip:
         base_slots = 0
     if base_slots > 0:
-        for code, name in pick_base_slice(len(BLUECHIP_BASE)):
+        sampled_bluechips = pick_base_slice(len(BLUECHIP_BASE))
+        ordered_bluechips = [p for p in sampled_bluechips if p[0] not in cooldown] + [
+            p for p in sampled_bluechips if p[0] in cooldown
+        ]
+        for code, name in ordered_bluechips:
             if len(base_added) >= base_slots:
                 break
-            if code in seen:
+            if code in hard_skip:
                 continue
             secid = derive_secid(code)
             try:
@@ -1695,10 +1731,11 @@ async def papertrade_candidate_refresh(
             except Exception as ex:
                 _gslogger.debug(f"[SayuStock][PaperTrade] candidate_refresh 补底仓 {code} 失败: {ex}")
                 continue
-            seen.add(code)
+            pool_codes_now.add(code)
+            hard_skip.add(code)
             base_added.append(code)
 
-    # ── 3) 补动量标的（多源 + 轮询交织）到 target，入池前过滤涨停/过热 ──
+    # ── 3) 补动量标的（宽拉 + 多源交织 + 质检 + 两层防空池填充） ──
     sources: dict[str, int] = {
         "sector": 0,
         "concept": 0,
@@ -1710,15 +1747,19 @@ async def papertrade_candidate_refresh(
         "news": 0,
         "deduped": 0,
         "overheated": 0,
+        "st_filtered": 0,
+        "suspended": 0,
+        "cooldown_skipped": 0,
+        "fallback_relaxed": 0,
     }
     added: list[dict[str, str]] = []
-    momentum_cap: int = max(0, tgt - len(seen))
+    momentum_cap: int = max(0, tgt - len(pool_codes_now))
     if batch_size > 0:
         momentum_cap = min(momentum_cap, batch_size)
 
     if momentum_cap > 0:
         import asyncio
-        from collections.abc import Awaitable
+        from collections.abc import Awaitable, Coroutine
 
         async def _safe_source(label: str, coro: Awaitable[list[str]]) -> list[tuple[str, str]]:
             try:
@@ -1728,40 +1769,41 @@ async def papertrade_candidate_refresh(
                 _gslogger.debug(f"[SayuStock][PaperTrade] candidate_refresh {label} 失败: {ex}")
                 return []
 
-        # 策略权重为 0 的来源**根本不拉**（省掉一整轮 HTTP），不是拉回来再丢
-        def _weight(label: str) -> float:
-            return float(pref.source_weights.get(label, 1.0)) if pref.source_weights else 1.0
+        eff_weights = adjust_source_weights_for_regime(pref.source_weights, macro_regime)
 
-        planned: list[tuple[str, Any]] = [
-            ("sector", _from_sector_top_picks(top_sectors=4, per_sector=3)),
-            ("concept", _from_concept_top_picks(top_concepts=3, per_concept=3)),
-            ("hotmap", _from_hotmap_top_n(n=12)),
-            ("gainer", _from_market_gainers(n=10)),
-            ("laggard", _from_market_laggards(n=8)),
-            ("amount", _from_amount_leaders(n=10)),
-            ("quality", _from_quality_roe(n=10)),
+        def _weight(label: str) -> float:
+            return eff_weights[label] if label in eff_weights else 1.0
+
+        chk = pref.filter_overheated
+        planned: list[tuple[str, Coroutine[object, object, list[str]]]] = [
+            ("sector", _from_sector_top_picks(top_sectors=5, per_sector=4, check_overheated=chk)),
+            ("concept", _from_concept_top_picks(top_concepts=4, per_concept=4, check_overheated=chk)),
+            ("hotmap", _from_hotmap_top_n(n=30, check_overheated=chk)),
+            ("gainer", _from_market_gainers(n=20, check_overheated=chk)),
+            ("laggard", _from_market_laggards(n=20, check_overheated=chk)),
+            ("amount", _from_amount_leaders(n=30, check_overheated=chk)),
+            ("quality", _from_quality_roe(n=30)),
             ("news", _from_news_extract_tickers()),
         ]
-        active: list[tuple[str, Any]] = []
+        active: list[tuple[str, Coroutine[object, object, list[str]]]] = []
         for label, coro in planned:
             if _weight(label) > 0:
                 active.append((label, coro))
             else:
                 coro.close()  # 未 await 的协程必须显式关闭，否则 RuntimeWarning 刷屏
 
-        # 多源并行拉取，降低串行时延
         batches = await asyncio.gather(*(_safe_source(label, coro) for label, coro in active))
         raw_pairs: list[tuple[str, str]] = []
         for batch in batches:
             raw_pairs.extend(batch)
 
-        # 去重（保留首次出现的 source），过滤非法 + 已 seen
+        # 去重（保留首次出现的 source），过滤非法 + 已在池/保护集
         uniq: list[tuple[str, str]] = []
         useen: Set[str] = set()
         for c, s in raw_pairs:
             if not (c and len(c) == 6 and c.isdigit()):
                 continue
-            if c in seen:
+            if c in hard_skip:
                 sources["deduped"] += 1
                 continue
             if c in useen:
@@ -1769,19 +1811,24 @@ async def papertrade_candidate_refresh(
             useen.add(c)
             uniq.append((c, s))
 
-        # 轮询交织：各源交替占位，避免 sector 一路写满
+        # 轮询交织后再按档位/策略权重稳定排序
         uniq = interleave_source_pairs(uniq)
-        # 权重 > 1 的来源额外提前：交织后再按权重稳定排序，高权重源先占满 momentum_cap
-        if pref.source_weights:
-            uniq.sort(key=lambda pair: -_weight(pair[1]))
+        uniq.sort(key=lambda pair: -_weight(pair[1]))
 
-        # 一次批量报价过滤涨停/过热（跌幅榜几乎不会被误杀）。
-        # 量能类策略会关掉这一层——涨停附近正是它的战场，过滤掉就没得做了。
-        if pref.filter_overheated:
-            kept: Set[str] = set(await filter_overheated([c for c, _ in uniq]))
-            sources["overheated"] = len(uniq) - len(kept)
-        else:
-            kept = {c for c, _ in uniq}
+        # 统一批量质检：过滤 ST/退市/停牌/涨跌停，并拿证券名称回填
+        kept_list, names_map, screen_stats = await screen_candidates(
+            [c for c, _ in uniq],
+            check_overheated=pref.filter_overheated,
+        )
+        kept: Set[str] = set(kept_list)
+        sources["overheated"] = screen_stats["overheated"]
+        sources["st_filtered"] = screen_stats["st_filtered"]
+        sources["suspended"] = screen_stats["suspended"]
+
+        eligible: list[tuple[str, str]] = [(c, s) for c, s in uniq if c in kept]
+        fresh_pairs: list[tuple[str, str]] = [(c, s) for c, s in eligible if c not in cooldown]
+        relaxed_pairs: list[tuple[str, str]] = [(c, s) for c, s in eligible if c in cooldown]
+        sources["cooldown_skipped"] = len(relaxed_pairs)
 
         _src_reason: dict[str, str] = {
             "sector": "行业板块龙头",
@@ -1793,45 +1840,56 @@ async def papertrade_candidate_refresh(
             "quality": "高ROE财务质量",
             "news": "新闻提及",
         }
-        for c, s in uniq:
-            if len(added) >= momentum_cap:
-                break
-            if c not in kept:
-                continue
-            secid = derive_secid(c)
-            src_label = _src_reason[s] if s in _src_reason else s
-            try:
-                await db.PaperAgentPoolRepo.upsert(
-                    account_id,
-                    stock_code=c,
-                    stock_name="",
-                    secid=secid,
-                    reason=f"{src_label}扫描（已过滤涨停/过热，priority=1）",
-                    added_by="auto_refresh",
-                    priority=1,
-                    expires_at=now + timedelta(hours=AUTO_EXPIRE_HOURS),
-                )
-            except Exception as ex:
-                _gslogger.debug(f"[SayuStock][PaperTrade] candidate_refresh 写入 {c} 失败: {ex}")
-                continue
-            seen.add(c)
-            added.append({"stock_code": c, "secid": secid, "source": s})
-            if s in sources:
-                sources[s] += 1
-            else:
-                sources[s] = 1
+
+        async def _try_add(pairs: list[tuple[str, str]], *, is_fallback: bool) -> None:
+            for c, s in pairs:
+                if len(added) >= momentum_cap:
+                    break
+                if c in hard_skip:
+                    continue
+                secid = derive_secid(c)
+                src_label = _src_reason[s] if s in _src_reason else s
+                stock_name = names_map[c] if c in names_map else ""
+                try:
+                    await db.PaperAgentPoolRepo.upsert(
+                        account_id,
+                        stock_code=c,
+                        stock_name=stock_name,
+                        secid=secid,
+                        reason=f"{src_label}扫描（已滤ST/涨跌停，priority=1）",
+                        added_by="auto_refresh",
+                        priority=1,
+                        expires_at=now + timedelta(hours=AUTO_EXPIRE_HOURS),
+                    )
+                except Exception as ex:
+                    _gslogger.debug(f"[SayuStock][PaperTrade] candidate_refresh 写入 {c} 失败: {ex}")
+                    continue
+                pool_codes_now.add(c)
+                hard_skip.add(c)
+                added.append({"stock_code": c, "stock_name": stock_name, "secid": secid, "source": s})
+                if s in sources:
+                    sources[s] += 1
+                else:
+                    sources[s] = 1
+                if is_fallback:
+                    sources["fallback_relaxed"] += 1
+
+        await _try_add(fresh_pairs, is_fallback=False)
+        if len(added) < momentum_cap and relaxed_pairs:
+            await _try_add(relaxed_pairs, is_fallback=True)
 
     pool_after: list[str] = []
     try:
         pool_after = await db.PaperAgentPoolRepo.list_codes(account_id)
     except Exception as e:
         _gslogger.debug(f"[SayuStock][PaperTrade] candidate_refresh 读池失败: {e}")
-        pool_after = list(seen)
+        pool_after = list(pool_codes_now)
 
     return json.dumps(
         {
             "account_name": acc.name,
             "strategy_id": strategy.id,
+            "macro_regime": macro_regime,
             "expired": expired,
             "evicted": evicted,
             "base_added": base_added,

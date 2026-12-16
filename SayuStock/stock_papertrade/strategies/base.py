@@ -141,14 +141,16 @@ class Strategy(ABC):
         return (
             f"每 30 分钟决策心跳（模拟盘「{account_name}」）：\n"
             f"{self.prompt_block(params)}\n"
-            "Phase 0: **每轮必调** papertrade_candidate_refresh() 轮换候选池，"
-            "再 papertrade_agent_pool_list 看池子。\n"
             "Phase 1: papertrade_account_query + papertrade_position_list；"
-            "有持仓时对每只回看 trade/decision 里的入场计划，禁止每轮重编止损。\n"
+            "有持仓时核对入场止损/止盈计划，禁止每轮重编止损。\n"
             f"{research}"
-            "Phase 执行: buy/sell 走 match_order → trade_insert（原子写流水+现金+持仓）→ "
-            "decision_insert；hold 只写 decision_insert。"
-            "禁止与 position_upsert 并行改股数。\n"
+            "Phase 持仓先判: 先评估持仓卖出/止损/止盈并落地，确认最新可用仓位。\n"
+            "Phase 候选轮换与买入: 带本轮 macro_regime 调 papertrade_candidate_refresh(macro_regime=...) "
+            "轮换候选池（已自动滤 ST/停牌/涨跌停并冷却刚淘汰/刚卖/连续低分否决标的），"
+            "再 papertrade_agent_pool_list + papertrade_watchlist_list 看新候选并决定买入；"
+            "若剩余仓位空间已贴近档位上限（<3%），无需对新候选做重度财报/外网检索。\n"
+            "Phase 执行: buy/sell 走 match_order → trade_insert（原子写流水+现金+持仓，卖出盈亏自动算）→ "
+            "decision_insert；hold 只写 decision_insert。禁止与 position_upsert 并行改股数。\n"
             "最终消息只输出 <<NO_BROADCAST>>。\n"
         )
 

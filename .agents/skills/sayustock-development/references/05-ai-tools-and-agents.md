@@ -74,7 +74,7 @@ async def get_vix_index(ctx: RunContext[ToolContext], …) -> str:
 | `stock_report_agent` | 完整股票/板块研报与个股财报年报深度分析 |
 | `papertrade_setup_agent` | 建账 / Kanban 树，走 trigger `send_init_command` |
 | `papertrade_decision_agent` / `papertrade_decision_volume` | 周期买卖决策 + 撮合写库（按策略注册表生成） |
-| `papertrade_pool_refresh_agent` | 候选池轮换 |
+| `papertrade_pool_refresh_agent` | 候选池轮换（周期触发已由 gate 停用并收归决策代理，仅保留手动/兼容注册） |
 | `papertrade_snapshot_agent` | 收盘净值快照 |
 | `papertrade_reporter_agent` | 模拟盘持仓速览图及模拟盘月报/季报/年报/持仓月报复盘 |
 | `papertrade_summary_agent` | 模拟盘明细汇总（账户+持仓+流水+决策日志） |

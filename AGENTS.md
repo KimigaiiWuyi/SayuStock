@@ -42,7 +42,7 @@ basedpyright --pythonpath <Core venv>/python
 - **行情与快讯**：业务侧只读 `get_market()` 与 `get_news_port()` 模型；禁读东财 `f*`，禁依赖 `utils/market/compat.py`（仅测试）；Port 错误是 `str`，禁传给 `build_*_render_data`；禁止 `web_search` 替代实时价。
 - **有图必有文字与显式告警**：`ai_return` / `_emit_ai_text` 必须在缓存命中 `return` 之前；HTML 页取数失败须经 `utils/warn_box.py` 标出并写入 `ai_return`。
 - **单源与注册**：指标单源 `utils/indicators.py`；渲染计算单源 `utils/render_data.py`；宏观提示词单源 `stock_macro/prompts.py`；模拟盘单源写 SQLModel（禁第二套账本）；新 `@sv` / `@ai_tools` 须在包 `__init__.py` 显式导入且 docstring 紧贴 `def`。
-- **代理边界**：`stock_agent` 仅做研究、严禁下单；宏观事件表全局一张；决策代理 prompt/工具为注册期常量，`prompt_block` 为建树快照；`AgentNode` 的 `when_to_use` / `match_keywords` 须带领域前缀（如 `模拟盘年报`、`持仓月报`、`个股财报年报`、`股票复盘`），禁止裸写 `年报`、`月报`、`复盘`、`决策`、`深度报告` 等泛用词，以免在通用群聊/个人总结场景与框架内部报告节点竞争路由。
+- **代理边界**：`stock_agent` 仅做研究、严禁下单；宏观事件表全局一张；模拟盘全部选股/刷池/买卖决策均在 `papertrade_decision_*` 单代理内完成（`papertrade_pool_refresh_agent` 周期任务已由 recurring gate 停用，禁再挂回 Kanban period 树）；决策代理 prompt/工具为注册期常量，`prompt_block` 为建树快照；`AgentNode` 的 `when_to_use` / `match_keywords` 须带领域前缀（如 `模拟盘年报`、`持仓月报`、`个股财报年报`、`股票复盘`），禁止裸写 `年报`、`月报`、`复盘`、`决策`、`深度报告` 等泛用词，以免在通用群聊/个人总结场景与框架内部报告节点竞争路由。
 
 ## Testing & 单元测试添加标准
 
@@ -64,6 +64,8 @@ basedpyright --pythonpath <Core venv>/python
    - 持仓与流水必须**双向对账**（补缺仓 + 删幽灵仓），遍历范围须含**只有持仓、零流水**的盘，且逻辑必须排在 `if not dirty` 早退之前。
    - `get_quote` 返回 `None`（如限流 `-400016`）时 `record_trade` 必须**就地 `return` 拒绝入库**并配短 `QUOTE_FAIL_TTL`（兼顾 None 收窄）。
    - `async_maker()` 退出 `with` 不自动提交：所有落库路径确认显式 `commit()`，核验持久化须另开独立连接复查。
+   - **卖出盈亏权威单源**：`sell` 的 `realized_pnl` 由 `append_with_cash_update` 按持仓 `old_avg` 调 `matcher.calc_realized_pnl` 权威计算（禁轻信调用方传 `0`），播报须取 `RecordResult.realized_pnl`；历史零盈亏卖出由 `heal_orphan_ledger()` 幂等回补并同步 `principal`。
+   - **候选池宽拉过滤与多盘隔离**：候选源须宽拉再源内过滤（统一经 `candidate_pool.is_ineligible_row` / `screen_candidates` 剔除 ST/`*ST`/退市/停牌/涨跌停并回填 `stock_name`，两层防空池但绝不放宽硬红线）；所有淘汰/刚卖/低分 `hold` 冷却与 SQL 查询须严格按 `account_id` 隔离，策略 `0.0` 禁用源永不放开；查 `SayuPaperDecision` 近窗须按 `id DESC LIMIT` 倒序扫，禁对无索引 `created_at` 全表扫描。
 
 ## Security
 

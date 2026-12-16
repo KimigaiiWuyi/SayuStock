@@ -325,6 +325,149 @@ def test_candidate_pool_merge_dedup_priority() -> None:
         merged = asyncio.run(pool.build_candidate_pool(1))
     assert merged == ["600519", "000001", "300750", "600005", "600006", "600008", "600009"]
 
+    # 硬红线过滤：ST/退市/停牌/涨跌停剔除，正常波动放行
+    assert pool.is_ineligible_row("300010", "ST豆神", 3.46, 1.2) is True
+    assert pool.is_ineligible_row("603359", "*ST东珠", 0.50, -2.0) is True
+    assert pool.is_ineligible_row("000005", "世纪退", 0.30, 0.0) is True
+    assert pool.is_ineligible_row("600519", "贵州茅台", 0.0, 0.0) is True
+    assert pool.is_ineligible_row("600519", "贵州茅台", 1500.0, 8.5) is True
+    assert pool.is_ineligible_row("600519", "贵州茅台", 1500.0, -8.5) is True
+    assert pool.is_ineligible_row("600519", "贵州茅台", 1500.0, 3.2) is False
+
+    # 宏观档位缩放：仅调节策略已启用源，禁用源(0.0)永不打开
+    vol_w = reg.resolve("volume_extremum").pool_preference({}).source_weights
+    scaled_vol = pool.adjust_source_weights_for_regime(vol_w, "防御")
+    assert scaled_vol["quality"] == 0.0 and scaled_vol["sector"] == 0.0 and scaled_vol["laggard"] > 0
+    mf_w = reg.resolve("multi_factor").pool_preference({}).source_weights
+    scaled_mf = pool.adjust_source_weights_for_regime(mf_w, "防御")
+    assert scaled_mf["quality"] > scaled_mf["gainer"]
+
+    # 多盘淘汰冷却隔离：盘1 淘汰不影响盘2
+    pool.clear_eviction_cooldown()
+    pool.record_evictions(1, ["000002", "688130"], ttl_hours=2.0, now_ts=1000.0)
+    assert pool.active_eviction_cooldown(1, now_ts=1001.0) == {"000002", "688130"}
+    assert pool.active_eviction_cooldown(2, now_ts=1001.0) == set()
+    assert pool.active_eviction_cooldown(1, now_ts=1000.0 + 7201.0) == set()
+
+    # 批量质检 + 刷新真轮换 + 多盘冷却隔离 + 两层防空池兜底 + 独立刷池 gate 停用
+    from types import SimpleNamespace
+
+    from SayuStock import stock_papertrade as pt_pkg
+    from SayuStock.stock_papertrade.quote_service import quote_service
+
+    assert asyncio.run(pt_pkg._disable_pool_refresh_cron()) is False
+
+    fake_quotes = {
+        "0.300010": SimpleNamespace(name="ST豆神", price=3.46, change_pct=1.0),
+        "1.603359": SimpleNamespace(name="*ST东珠", price=0.50, change_pct=-1.0),
+        "0.000002": SimpleNamespace(name="万科A", price=3.00, change_pct=-1.5),
+        "1.688130": SimpleNamespace(name="晶华微", price=9.14, change_pct=-3.0),
+        "1.600900": SimpleNamespace(name="长江电力", price=30.67, change_pct=0.8),
+        "1.601088": SimpleNamespace(name="中国神华", price=42.10, change_pct=1.1),
+        "1.600519": SimpleNamespace(name="贵州茅台", price=0.0, change_pct=0.0),
+        "0.000555": SimpleNamespace(name="神州信息", price=13.0, change_pct=9.2),
+    }
+
+    async def _fake_details(secids: list[str]) -> dict[str, object]:
+        return {s: fake_quotes[s] for s in secids if s in fake_quotes}
+
+    with patch.object(quote_service, "get_details_batch", _fake_details):
+        kept, names_map, stats = asyncio.run(pool.screen_candidates(["300010", "603359", "600519", "000555", "600900"]))
+    assert kept == ["600900"] and names_map == {"600900": "长江电力"}
+    assert stats["st_filtered"] == 2 and stats["suspended"] == 1 and stats["overheated"] == 1
+
+    # 端到端 papertrade_candidate_refresh：淘汰不立刻回池 + 滤 ST + 写名称 + 极端放宽冷却不空池
+    pool.clear_eviction_cooldown()
+    acc1 = SayuPaperAccount(id=1, name="默认盘", strategy_id="multi_factor", cash=1e6, enabled=1)
+    acc2 = SayuPaperAccount(id=2, name="放量盘", strategy_id="volume_extremum", cash=1e6, enabled=1)
+    stored: dict[int, list[SimpleNamespace]] = {
+        1: [
+            SimpleNamespace(
+                stock_code="000002", stock_name="万科A", added_by="auto_refresh", created_at=datetime(2026, 12, 16, 9)
+            )
+        ],
+        2: [],
+    }
+    upserted: list[tuple[int, str, str]] = []
+
+    async def _list_by_acc(aid: int) -> list[SimpleNamespace]:
+        return list(stored[aid])
+
+    async def _list_codes(aid: int) -> list[str]:
+        return [e.stock_code for e in stored[aid]]
+
+    async def _remove(aid: int, code: str) -> bool:
+        before = len(stored[aid])
+        stored[aid] = [e for e in stored[aid] if e.stock_code != code]
+        return len(stored[aid]) < before
+
+    async def _upsert(aid: int, *, stock_code: str, stock_name: str = "", added_by: str = "", **_: object) -> None:
+        upserted.append((aid, stock_code, stock_name))
+        stored[aid] = [e for e in stored[aid] if e.stock_code != stock_code]
+        stored[aid].append(
+            SimpleNamespace(stock_code=stock_code, stock_name=stock_name, added_by=added_by, created_at=datetime.now())
+        )
+
+    async def _sold(aid: int, *, since: datetime) -> set[str]:
+        return {"601088"} if aid == 1 else set()
+
+    async def _rejected(aid: int, *, since: datetime, **_: object) -> set[str]:
+        return {"688130"} if aid == 1 else set()
+
+    src_patch = {
+        "_from_position": _empty,
+        "_from_watchlist": _empty,
+        "_from_sector_top_picks": _source(["300010", "600900"]),
+        "_from_concept_top_picks": _empty,
+        "_from_hotmap_top_n": _source(["000002", "688130", "601088"]),
+        "_from_market_gainers": _empty,
+        "_from_market_laggards": _source(["603359", "000002"]),
+        "_from_amount_leaders": _source(["688130", "600900"]),
+        "_from_quality_roe": _source(["603359", "601088"]),
+        "_from_news_extract_tickers": _empty,
+    }
+    with (
+        patch.multiple(pool, **src_patch),
+        patch.object(quote_service, "get_details_batch", _fake_details),
+        patch.object(ai_tools, "_deny_write", AsyncMock(return_value="")),
+        patch.object(db.PaperAgentPoolRepo, "cleanup_expired_for", AsyncMock(return_value=0)),
+        patch.object(db.PaperAgentPoolRepo, "list_by_account", _list_by_acc),
+        patch.object(db.PaperAgentPoolRepo, "list_codes", _list_codes),
+        patch.object(db.PaperAgentPoolRepo, "remove", _remove),
+        patch.object(db.PaperAgentPoolRepo, "upsert", _upsert),
+        patch.object(db.PaperTradeRepo, "recent_sold_codes", _sold),
+        patch.object(db.PaperDecisionRepo, "recent_rejected_hold_codes", _rejected),
+    ):
+        # 盘1：名额仅 1 个动量位，优先选新鲜票 600900（跳过刚淘汰 000002、刚卖 601088、否决 688130、ST 300010/603359）
+        with patch.object(ai_tools, "_write_account", AsyncMock(return_value=(acc1, ""))):
+            r1 = json.loads(
+                asyncio.run(
+                    ai_tools.papertrade_candidate_refresh(
+                        ctx=AsyncMock(), target_size=6, rotate_out=1, batch_size=1, macro_regime="防御"
+                    )
+                )
+            )
+        assert r1["evicted"] == ["000002"] and r1["sources"]["st_filtered"] == 2
+        assert [x["stock_code"] for x in r1["added"]] == ["600900"]
+        assert r1["added"][0]["stock_name"] == "长江电力" and r1["sources"]["fallback_relaxed"] == 0
+
+        # 盘2（放量盘）：不受盘1 冷却影响，正常收进 000002 / 688130 / 600900，且仍零 ST
+        with patch.object(ai_tools, "_write_account", AsyncMock(return_value=(acc2, ""))):
+            r2 = json.loads(
+                asyncio.run(ai_tools.papertrade_candidate_refresh(ctx=AsyncMock(), target_size=5, rotate_out=0))
+            )
+        added2 = {x["stock_code"] for x in r2["added"]}
+        assert "000002" in added2 and "688130" in added2 and "300010" not in added2 and "603359" not in added2
+
+        # 盘1 极端情况：新鲜票已进池，仅剩冷却票时放宽软冷却防空池，但绝不放行 ST
+        with patch.object(ai_tools, "_write_account", AsyncMock(return_value=(acc1, ""))):
+            r1_fb = json.loads(
+                asyncio.run(ai_tools.papertrade_candidate_refresh(ctx=AsyncMock(), target_size=8, rotate_out=0))
+            )
+        added_fb = {x["stock_code"] for x in r1_fb["added"]}
+        assert r1_fb["sources"]["fallback_relaxed"] > 0 and "300010" not in added_fb and "603359" not in added_fb
+    pool.clear_eviction_cooldown()
+
 
 def test_holiday_heal_and_reconciliation(tmp_path: Path) -> None:
     """休市自愈：时间解析不兜底now()、当天不删、双向持仓对账、AST防早退及归档复活持久化。"""
