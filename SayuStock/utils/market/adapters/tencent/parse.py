@@ -8,7 +8,7 @@ from datetime import datetime
 
 from .._base import BJ_CODE_PREFIXES
 from .client import PROVIDER
-from ...enums import KlinePeriod
+from ...enums import AssetClass, KlinePeriod
 from ...errors import MarketError, empty_error, parse_error
 from ...models import Bar, Quote, SymbolRef, KlineSeries, IntradayPoint, IntradaySeries
 
@@ -652,7 +652,11 @@ def parse_minute_payload(
             open_px = price
         day_high = price if day_high is None else max(day_high, price)
         day_low = price if day_low is None else min(day_low, price)
-        avg_price = cum_amount / cum_vol if cum_vol > 0 else price
+        # 指数累计成交额/成交量算出来是全市场均价（约十几元），与指数点位不在同一量纲
+        if symbol.asset_class == AssetClass.INDEX:
+            avg_price = price
+        else:
+            avg_price = cum_amount / cum_vol if cum_vol > 0 else price
         points.append(
             IntradayPoint(
                 ts=ts,
@@ -712,6 +716,7 @@ def _parse_day_minute_rows(
     trade_date: str,
     vol_scale: float,
     max_hhmm: str = "1500",
+    is_index: bool = False,
 ) -> list[IntradayPoint]:
     """单日 "HHMM price 累计量 [累计额]" → 分钟差分点列（过滤收盘后固定价）。"""
     points: list[IntradayPoint] = []
@@ -744,7 +749,7 @@ def _parse_day_minute_rows(
         if cum_amount is not None and isfinite(cum_amount):
             minute_amount = max(0.0, cum_amount - prev_cum_amount)
             prev_cum_amount = cum_amount
-            avg_price = cum_amount / cum_vol if cum_vol > 0 else price
+            avg_price = price if is_index else (cum_amount / cum_vol if cum_vol > 0 else price)
         else:
             minute_amount = 0.0
             avg_price = price
@@ -802,7 +807,13 @@ def parse_fdays_payload(
     for date_key in selected_dates:
         prec, rows = by_date[date_key]
         trade_date = f"{date_key[:4]}-{date_key[4:6]}-{date_key[6:]}"
-        day_points = _parse_day_minute_rows(rows, trade_date=trade_date, vol_scale=vol_scale, max_hhmm=max_hhmm)
+        day_points = _parse_day_minute_rows(
+            rows,
+            trade_date=trade_date,
+            vol_scale=vol_scale,
+            max_hhmm=max_hhmm,
+            is_index=symbol.asset_class == AssetClass.INDEX,
+        )
         if day_points:
             valid_days.append((date_key, prec))
             all_points.extend(day_points)

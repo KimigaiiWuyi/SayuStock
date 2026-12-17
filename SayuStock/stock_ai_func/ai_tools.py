@@ -274,7 +274,7 @@ async def get_sector_heatmap(
 
 @ai_tools(
     covers=[
-        "A股个股排行榜：成交额/换手率/ROE/净利润增速/主力资金流等指标排名",
+        "A股个股与板块排行榜：全市场/行业板块/概念板块/创业板/科创板/具体行业的成交额/成交量/换手率/ROE/资金流排名",
     ],
 )
 async def get_market_ranking(
@@ -282,8 +282,9 @@ async def get_market_ranking(
     rank_by: str = "amount",
     n: int = 20,
     high_first: bool | None = None,
+    board: str | None = None,
 ) -> str:
-    """查询沪深 A 股通用排行榜（东财 clist）：资金流 / 换手 / ROE / 量额 / 净利增速等。
+    """查询通用排行榜（东财 clist / 新浪备源）：资金流 / 换手 / ROE / 量额 / 净利增速等，支持分板块。
 
     Args:
         rank_by: 排行类型（英文键或中文别名均可），支持：
@@ -296,8 +297,12 @@ async def get_market_ranking(
             - ``profit_yoy`` / 净利润增长率 / 净利润同比
         n: 返回条数，1～50，默认 20
         high_first: 是否高→低。``None`` 用该榜默认（资金流出默认低→高）
+        board: 可选板块/市场范围，默认全沪深A股；支持：
+            - 板块总榜：``行业板块`` / ``概念板块`` / ``地域板块``
+            - 交易板块：``创业板`` / ``科创板`` / ``北证A`` / ``主板`` / ``沪A`` / ``深A`` / ``港股`` / ``美股``
+            - 具体行业或概念名称（如 ``半导体``、``人工智能``）
 
-    返回 JSON：``rank_by`` / ``items``（code/name/price/change_pct/metric/…）/
+    返回 JSON：``rank_by`` / ``board`` / ``items``（code/name/price/change_pct/metric/…）/
     ``caveat`` / ``unit_hint``。
 
     ⚠️ **硬纪律（读完再调）**：
@@ -309,8 +314,10 @@ async def get_market_ranking(
     import json as _json
 
     from ..utils.market_ranking import fetch_market_ranking
+    from ..stock_info.draw_market_rank import normalize_rank_board
 
-    payload = await fetch_market_ranking(rank_by, n=n, high_first=high_first)
+    norm_board = normalize_rank_board(board) if board and board.strip() else None
+    payload = await fetch_market_ranking(rank_by, n=n, high_first=high_first, board=norm_board)
     return _json.dumps(payload, ensure_ascii=False, default=str)
 
 

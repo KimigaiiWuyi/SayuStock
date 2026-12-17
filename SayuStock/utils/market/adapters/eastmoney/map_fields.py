@@ -113,6 +113,7 @@ CLIST_SCREENER_FIELDS = (
 # f193=主力净比(%)；f184=总营收同比(%)——勿把净比写成 f184
 RANK_FIELD = {
     "code": "f12",
+    "market_id": "f13",
     "name": "f14",
     "price": "f2",
     "change_pct": "f3",
@@ -120,6 +121,8 @@ RANK_FIELD = {
     "volume": "f5",
     "turnover_rate": "f8",
     "industry": "f100",
+    "lead_name": "f128",
+    "lead_change_pct": "f136",
     "main_net_inflow": "f62",
     "main_net_inflow_pct": "f193",
     "super_large_net": "f66",

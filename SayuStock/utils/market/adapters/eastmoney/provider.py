@@ -358,14 +358,57 @@ class EastMoneyMarketData:
             return network_error(raw, provider=PROVIDER)
         return parse_board_members_payload(raw, board_code=bk_code)
 
+    async def _resolve_rank_fs(
+        self,
+        board: str | None,
+        *,
+        rank_by: RankBy,
+    ) -> tuple[str, str, bool, bool, str | None] | MarketError:
+        """board → (fs, scope_label, include_lead, allow_any_code, unit_hint_override)。"""
+        default_fs = market_dict["沪深A"] if "沪深A" in market_dict else "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23"
+        raw = (board or "").strip()
+        if not raw or raw in ("沪深A", "A股", "a股", "沪深"):
+            return default_fs, "沪深A", False, False, None
+        if raw in ("主板", "沪深主板"):
+            return "m:0 t:6,m:1 t:2", "沪深主板", False, False, None
+        board_lists = {"行业板块", "概念板块", "地域板块"}
+        if raw in board_lists and raw in market_dict:
+            return market_dict[raw], raw, True, True, None
+        non_a_markets = {"港股", "美股", "中概股", "中国概念股"}
+        if raw in market_dict:
+            allow_any = raw in non_a_markets
+            unit_hint = "股" if allow_any and rank_by == RankBy.VOLUME else None
+            return market_dict[raw], raw, False, allow_any, unit_hint
+        if _is_bk_market(raw):
+            fs = raw if raw.lower().startswith("b:") else f"b:{raw.upper()}+f:!50"
+            return fs, raw, False, False, None
+
+        from ....sector_resolve import match_sector_menu
+
+        first_err: MarketError | None = None
+        for kind in ("industry", "concept"):
+            menu = await self.sector_menu(kind)
+            if isinstance(menu, MarketError):
+                if first_err is None:
+                    first_err = menu
+                continue
+            matched = match_sector_menu(raw, menu)
+            if matched is not None:
+                matched_name, bk_code = matched
+                return f"b:{bk_code}+f:!50", matched_name, False, False, None
+        if first_err is not None:
+            return first_err
+        return not_found(f"未找到板块「{raw}」", provider=PROVIDER)
+
     async def rank_list(
         self,
         rank_by: RankBy | str,
         *,
         limit: int = 20,
         high_first: bool | None = None,
+        board: str | None = None,
     ) -> RankSnapshot | MarketError:
-        """沪深 A 通用 clist 排行；f* 只在 parse_rank 内解析。"""
+        """通用 clist 排行（支持全市场、交易板块、板块总榜及具体行业/概念成分）；f* 仅在 parse_rank 解析。"""
         key = resolve_rank_by(rank_by)
         if key is None or key not in RANK_SPECS_INTERNAL:
             return unsupported(f"未知 rank_by={rank_by!r}", provider=PROVIDER)
@@ -374,7 +417,10 @@ class EastMoneyMarketData:
         lim = max(1, min(int(limit), 100))
         use_high_first = spec.default_high_first if high_first is None else bool(high_first)
         po = 1 if use_high_first else 0
-        fs = market_dict["沪深A"] if "沪深A" in market_dict else "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23"
+        resolved = await self._resolve_rank_fs(board, rank_by=key)
+        if isinstance(resolved, MarketError):
+            return resolved
+        fs, scope_label, include_lead, allow_any_code, unit_hint_override = resolved
         url = "https://push2.eastmoney.com/api/qt/clist/get"
         params = [
             ("pz", str(min(100, max(lim, 40)))),
@@ -385,12 +431,20 @@ class EastMoneyMarketData:
             ("fid", spec.sort_fid),
             ("pn", "1"),
             ("fs", fs),
-            ("fields", rank_fields_csv(spec)),
+            ("fields", rank_fields_csv(spec, include_lead=include_lead)),
         ]
         raw = await EASTMONEY_REQUESTER.stock_request(url, "GET", params=params)
         if isinstance(raw, int):
             return network_error(f"rank clist 失败: {raw}", provider=PROVIDER)
-        return parse_rank_payload(raw, spec=spec, high_first=use_high_first, limit=lim)
+        return parse_rank_payload(
+            raw,
+            spec=spec,
+            high_first=use_high_first,
+            limit=lim,
+            allow_any_code=allow_any_code,
+            scope=scope_label,
+            unit_hint_override=unit_hint_override,
+        )
 
     async def hotmap(self) -> BoardSnapshot | MarketError:
         raw = await EASTMONEY_REQUESTER.get_hotmap()

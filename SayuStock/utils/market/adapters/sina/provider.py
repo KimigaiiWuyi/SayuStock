@@ -36,6 +36,7 @@ from .parse import (
     parse_us_mink_intraday,
     sina_symbol_from_secid,
     parse_hq_line_commodity,
+    parse_board_rank_summary,
     parse_global_futures_mink,
     parse_global_futures_daily,
     sina_global_futures_symbol,
@@ -422,18 +423,50 @@ class SinaMarketData(PartialMarketData):
         *,
         limit: int = 20,
         high_first: bool | None = None,
+        board: str | None = None,
     ) -> RankSnapshot | MarketError:
         key = resolve_rank_by(rank_by)
         if key is None:
             return unsupported(f"新浪不支持排行 {rank_by!r}", provider=PROVIDER)
         lim = max(1, min(int(limit), 100))
-        if key in SINA_RANK_SORT:
-            # high_first 与 asc 的反义关系沿用行情中心排序
+        scope = (board or "").strip()
+
+        if scope in ("行业板块", "概念板块", "地域板块"):
+            if key not in (RankBy.AMOUNT, RankBy.VOLUME):
+                return unsupported(f"新浪板块排行不支持 {rank_by!r}", provider=PROVIDER)
             high = True if high_first is None else bool(high_first)
-            rows = await fetch_node_rows("hs_a", sort=SINA_RANK_SORT[key], asc=not high, limit=lim)
+            if scope == "行业板块":
+                payload = await fetch_industry_summary()
+            elif scope == "概念板块":
+                payload = await fetch_fljk_summary("class")
+            else:
+                payload = await fetch_fljk_summary("area")
+            if isinstance(payload, str):
+                return network_error(payload, provider=PROVIDER)
+            return parse_board_rank_summary(payload, rank_by=key, high_first=high, limit=lim, scope=scope)
+
+        if key in SINA_RANK_SORT:
+            high = True if high_first is None else bool(high_first)
+            if not scope or scope in ("沪深A", "A股", "a股", "沪深"):
+                node = "hs_a"
+                scope_label = "沪深A"
+            elif scope.startswith(("gn_", "hangye_", "new_")):
+                node = scope
+                scope_label = scope
+            else:
+                # 新浪仅对概念/行业菜单可映射的具体板块查成分；创业板/科创板/港美股等交回东财
+                resolved_node = await self._sector_node(scope)
+                if resolved_node is None:
+                    return unsupported(f"新浪不支持板块排行 {scope}", provider=PROVIDER)
+                node = resolved_node
+                scope_label = scope
+            rows = await fetch_node_rows(node, sort=SINA_RANK_SORT[key], asc=not high, limit=lim)
             if isinstance(rows, MarketError):
                 return rows
-            return parse_rank_rows(rows, rank_by=key, high_first=high, limit=lim)
+            return parse_rank_rows(rows, rank_by=key, high_first=high, limit=lim, scope=scope_label)
+
+        if scope and scope not in ("沪深A", "A股", "a股", "沪深"):
+            return unsupported(f"新浪资金流排行不支持指定板块 {scope}", provider=PROVIDER)
         if key not in MONEY_FLOW_RANK_BY:
             return unsupported(f"新浪不支持排行 {rank_by!r}", provider=PROVIDER)
         # 主力净流入榜默认降序；净流出榜需要升序才能把负值最大的排在前面

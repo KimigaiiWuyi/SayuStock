@@ -24,7 +24,7 @@ import pandas as pd
 from .indicators import swing_stats, normalize_pct, compute_indicators
 from .time_range import get_session_anchor_date
 from .render_data import IpoCalendarRow, IpoCalendarRenderData
-from .market.enums import IpoStage
+from .market.enums import IpoStage, AssetClass
 from .market.models import Quote, KlineSeries, BoardSnapshot, IntradaySeries
 from .market.convert.dataframe import kline_to_df
 
@@ -323,6 +323,34 @@ def _ext_quote_text(quote: Quote | None) -> str:
     return f"{quote.ext_session}: {quote.ext_price}{tail}"
 
 
+def _intraday_yellow_line_text(series: IntradaySeries, ndays: int) -> str:
+    """单股/指数分时黄线文字摘要（与图表同口径，无有效黄线时返回空串）。"""
+    if not series.points:
+        return ""
+    q = series.quote
+    if ndays > 1:
+        ref = series.ref_close or (series.points[0].open or series.points[0].price)
+    elif q is not None and q.prev_close:
+        ref = q.prev_close
+    else:
+        ref = series.points[0].open or series.points[0].price
+    if not ref or ref <= 0:
+        return ""
+    valid_points = [
+        p for p in series.points if p.price > 0 and p.avg_price > 0 and (ref * 0.2 <= p.avg_price <= ref * 5.0)
+    ]
+    if not valid_points or not any(abs(p.avg_price - p.price) > 1e-6 for p in valid_points):
+        return ""
+    last = valid_points[-1]
+    avg_pct = (last.avg_price / ref - 1.0) * 100.0
+    white_px = q.price if (ndays == 1 and q is not None and q.price > 0) else last.price
+    white_pct = (white_px / ref - 1.0) * 100.0
+    if series.symbol.asset_class == AssetClass.INDEX:
+        diff = avg_pct - white_pct
+        return f"黄线(领先指标): {last.avg_price:.2f} ({avg_pct:+.2f}%)  黄白差: {diff:+.2f}%"
+    return f"分时均价(黄线): {last.avg_price:.2f} ({avg_pct:+.2f}%)"
+
+
 def single_stock_text(
     series: IntradaySeries | list[IntradaySeries],
     is_multi: bool = False,
@@ -360,6 +388,8 @@ def single_stock_text(
         return ""
     q = series.quote
     day_line = _intraday_day_close_line(series) if ndays > 1 else ""
+    yellow_line = _intraday_yellow_line_text(series, ndays)
+    extra_lines = "\n".join(line for line in (yellow_line, day_line) if line)
     last_trend = next((p.price for p in reversed(series.points) if p.price != 0.0), None)
     last_px = q.price if q is not None else last_trend
     name = series.symbol.display_name
@@ -378,13 +408,13 @@ def single_stock_text(
                 f"换手率: {q.turnover_rate}%  成交额: {q.amount}  "
                 f"成交量: {q.volume}"
             )
-        if day_line:
-            return text + "\n" + day_line
+        if extra_lines:
+            return text + "\n" + extra_lines
         return text
     if q is None:
         text = f"【{name} {span}行情】\n最新价: {last_px}"
-        if day_line:
-            return text + "\n" + day_line
+        if extra_lines:
+            return text + "\n" + extra_lines
         return text
     ext_line = _ext_quote_text(q)
     ext_block = f"\n{ext_line}" if ext_line else ""
@@ -396,8 +426,8 @@ def single_stock_text(
         f"换手率: {q.turnover_rate}%  成交额: {q.amount}  "
         f"成交量: {q.volume}"
     )
-    if day_line:
-        return text + "\n" + day_line
+    if extra_lines:
+        return text + "\n" + extra_lines
     return text
 
 

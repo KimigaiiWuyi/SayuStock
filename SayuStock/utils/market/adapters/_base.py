@@ -122,7 +122,9 @@ class PartialMarketData:
         *,
         limit: int = 20,
         high_first: bool | None = None,
+        board: str | None = None,
     ) -> RankSnapshot | MarketError:
+        _ = rank_by, limit, high_first, board
         return unsupported("rank_list 未实现", provider=self.provider_name)
 
     async def hotmap(self) -> BoardSnapshot | MarketError:

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from ...enums import RankBy, resolve_rank_by
 from ...errors import MarketError, empty_error, parse_error
 from ...models import RANKING_CAVEAT, RankRow, RankSnapshot
-from .json_util import opt_str, opt_float, as_mapping, require_mapping
+from .json_util import opt_int, opt_str, opt_float, as_mapping, require_mapping
 from .map_fields import PROVIDER, RANK_SORT, RANK_FIELD
 
 __all__ = [
@@ -113,6 +113,7 @@ RANK_SPECS_INTERNAL: dict[RankBy, RankSpecInternal] = {
 
 _BASE_FIELDS: tuple[str, ...] = (
     RANK_FIELD["code"],
+    RANK_FIELD["market_id"],
     RANK_FIELD["name"],
     RANK_FIELD["price"],
     RANK_FIELD["change_pct"],
@@ -122,11 +123,17 @@ _BASE_FIELDS: tuple[str, ...] = (
     RANK_FIELD["industry"],
 )
 
+_LEAD_FIELDS: tuple[str, ...] = (
+    RANK_FIELD["lead_name"],
+    RANK_FIELD["lead_change_pct"],
+)
 
-def rank_fields_csv(spec: RankSpecInternal) -> str:
+
+def rank_fields_csv(spec: RankSpecInternal, *, include_lead: bool = False) -> str:
     seen: set[str] = set()
     ordered: list[str] = []
-    for f in _BASE_FIELDS + (spec.metric_field,) + spec.extra_fields:
+    extra = spec.extra_fields + (_LEAD_FIELDS if include_lead else ())
+    for f in _BASE_FIELDS + (spec.metric_field,) + extra:
         if f not in seen:
             seen.add(f)
             ordered.append(f)
@@ -141,14 +148,24 @@ def _iter_diff(diff: object) -> Sequence[Mapping[str, object]]:
     return []
 
 
-def parse_rank_row(row: Mapping[str, object], *, spec: RankSpecInternal, rank: int) -> RankRow | None:
+def parse_rank_row(
+    row: Mapping[str, object],
+    *,
+    spec: RankSpecInternal,
+    rank: int,
+    allow_any_code: bool = False,
+) -> RankRow | None:
     code = (opt_str(row, RANK_FIELD["code"]) or "").strip()
-    if not (len(code) == 6 and code.isdigit()):
+    if not code:
+        return None
+    if not allow_any_code and not (len(code) == 6 and code.isdigit()):
         return None
     metric = opt_float(row, spec.metric_field)
     if metric is None:
         return None
     name = opt_str(row, RANK_FIELD["name"]) or code
+    market_id = opt_int(row, RANK_FIELD["market_id"])
+    secid = f"{market_id}.{code}" if market_id is not None else None
     main_inflow = main_pct = super_net = large_net = None
     debt = rev_yoy = roe_v = None
     if spec.key in (RankBy.MAIN_INFLOW, RankBy.MAIN_OUTFLOW):
@@ -180,6 +197,9 @@ def parse_rank_row(row: Mapping[str, object], *, spec: RankSpecInternal, rank: i
         debt_ratio=debt,
         revenue_yoy=rev_yoy,
         roe=roe_v,
+        secid=secid,
+        lead_name=opt_str(row, RANK_FIELD["lead_name"]),
+        lead_change_pct=opt_float(row, RANK_FIELD["lead_change_pct"]),
     )
 
 
@@ -189,6 +209,9 @@ def parse_rank_payload(
     spec: RankSpecInternal,
     high_first: bool,
     limit: int,
+    allow_any_code: bool = False,
+    scope: str | None = None,
+    unit_hint_override: str | None = None,
 ) -> RankSnapshot | MarketError:
     root = as_mapping(payload)
     if root is None:
@@ -200,7 +223,7 @@ def parse_rank_payload(
         return empty_error("rank 缺少 diff", provider=PROVIDER)
     rows: list[RankRow] = []
     for item in _iter_diff(data["diff"]):
-        row = parse_rank_row(item, spec=spec, rank=len(rows) + 1)
+        row = parse_rank_row(item, spec=spec, rank=len(rows) + 1, allow_any_code=allow_any_code)
         if row is None:
             continue
         rows.append(row)
@@ -211,8 +234,9 @@ def parse_rank_payload(
     return RankSnapshot(
         rank_by=spec.key.value,
         rank_by_label=spec.metric_label,
-        unit_hint=spec.unit_hint,
+        unit_hint=unit_hint_override or spec.unit_hint,
         high_first=high_first,
         caveat=RANKING_CAVEAT,
         rows=tuple(rows),
+        scope=scope,
     )

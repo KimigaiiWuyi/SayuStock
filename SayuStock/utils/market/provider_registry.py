@@ -444,8 +444,11 @@ class ConfigurableEquityMarket:
         *,
         limit: int = 20,
         high_first: bool | None = None,
+        board: str | None = None,
     ) -> RankSnapshot | MarketError:
-        result = await self._dispatch("rank_list", "rank_list", rank_by, limit=limit, high_first=high_first)
+        result = await self._dispatch(
+            "rank_list", "rank_list", rank_by, limit=limit, high_first=high_first, board=board
+        )
         return cast("RankSnapshot | MarketError", result)
 
     async def hotmap(self) -> BoardSnapshot | MarketError:

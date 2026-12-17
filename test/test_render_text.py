@@ -194,11 +194,42 @@ def test_single_stock_text_one_day() -> None:
     )
     series = IntradaySeries(
         symbol,
-        (IntradayPoint(datetime(2026, 7, 23, 9, 30), 12.3, 12.0, 12.5, 11.9, 100, 1230, 12.3),),
+        (IntradayPoint(datetime(2026, 7, 23, 9, 30), 12.3, 12.0, 12.5, 11.9, 100, 1230, 12.12),),
         quote,
     )
     text = rt.single_stock_text(series)
     assert "某股" in text and "12.3" in text and "分时行情" in text
+    assert "分时均价(黄线): 12.12 (+1.00%)" in text
+
+    idx_sym = SymbolRef("000001", "上证指数", AssetClass.INDEX, "SSE", "1.000001", "指数")
+    idx_q = Quote(
+        idx_sym,
+        3616.95,
+        3622.11,
+        3630.0,
+        3615.0,
+        3627.0,
+        -0.28,
+        -10.05,
+        2.5e8,
+        4.07e11,
+        0.5,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        datetime(2026, 12, 17, 11, 30),
+    )
+    idx_series = IntradaySeries(
+        idx_sym,
+        (IntradayPoint(datetime(2026, 12, 17, 11, 30), 3616.95, 3622.11, 3630.0, 3615.0, 1e6, 1e9, 3650.0),),
+        idx_q,
+    )
+    idx_text = rt.single_stock_text(idx_series)
+    assert "黄线(领先指标): 3650.00" in idx_text and "黄白差:" in idx_text
 
     us_sym = SymbolRef("NVDA", "英伟达", AssetClass.EQUITY, "US", "105.NVDA", "美股")
     us_q = Quote(

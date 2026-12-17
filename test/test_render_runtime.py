@@ -457,9 +457,48 @@ def test_chart_and_card_gallery_render_with_evidence() -> None:
                 replace(_kline_series("BTC-USDT", n=134, seed=11), provider="okx"),
             ]
         )
+        idx_sym = SymbolRef("000001", "上证指数", AssetClass.INDEX, "SSE", "1.000001", "指数")
+        idx_times = get_trading_datetimes_bjt("1.000001", now_bjt=datetime(2026, 12, 17, 11, 30))
+        idx_pts = tuple(
+            IntradayPoint(
+                t,
+                3627.0 + sin(i / 22) * 14.0 - i * 0.09,
+                3627.0,
+                3642.0,
+                3612.0,
+                1.2e6,
+                2.0e9,
+                3627.0 + sin(i / 18 + 0.5) * 18.0 + i * 0.16,
+            )
+            for i, t in enumerate(idx_times[:121])
+        )
+        idx_q = Quote(
+            symbol=idx_sym,
+            price=idx_pts[-1].price,
+            open=3627.0,
+            high=3642.0,
+            low=3612.0,
+            prev_close=3627.0,
+            change_pct=(idx_pts[-1].price / 3627.0 - 1) * 100,
+            change_amount=idx_pts[-1].price - 3627.0,
+            volume=2.5e8,
+            amount=4.07e11,
+            turnover_rate=0.65,
+            pe=None,
+            pb=None,
+            market_cap=None,
+            float_market_cap=None,
+            industry=None,
+            limit_up=None,
+            limit_down=None,
+            as_of=None,
+            provider="eastmoney",
+        )
+        idx_single = IntradaySeries(idx_sym, idx_pts, idx_q, ndays=1, provider="eastmoney")
         charts = {
             "01-intraday": prepare_single_intraday(replace(single, points=single.points[-158:], ndays=1)),
             "01b-us-intraday-ext": prepare_single_intraday(us_single),
+            "01c-index-yellow-white": prepare_single_intraday(idx_single),
             "02-intraday-five-day": prepare_single_intraday(single),
             "02b-us-five-day-ext": prepare_single_intraday(us_five),
             "04-multi-five-day": prepare_multi_intraday([single, multi]),
@@ -472,6 +511,9 @@ def test_chart_and_card_gallery_render_with_evidence() -> None:
             assert "数据来源" in html_chart
             if name == "01b-us-intraday-ext":
                 assert "夜盘" in html_chart and "136.80" in html_chart and "-1.45%" in html_chart
+            if name == "01c-index-yellow-white":
+                assert "黄白线走势" in html_chart and "白线(加权)" in html_chart
+                assert "黄线(领先)" in html_chart and "黄白差" in html_chart
             if name == "02b-us-five-day-ext":
                 assert "盘前" in html_chart and "140.455" in html_chart and "+1.18%" in html_chart
             payload = await render_chart(page)
@@ -798,13 +840,58 @@ def test_chart_and_card_gallery_render_with_evidence() -> None:
             sources=("sina",),
             failures=[Failure("放量示例20(002019)", "分时接口超时")],
         )
+        rank_board_rows = tuple(
+            RankRow(
+                rank=i + 1,
+                code=f"BK10{20 + i:02d}",
+                name=("半导体", "软件开发", "证券", "通信设备", "电池", "汽车整车", "消费电子", "光伏设备")[i],
+                price=1200.0 + i * 85.5,
+                change_pct=(4.15, 2.86, -0.72, 5.42, -1.35, 1.18, 0.45, -2.10)[i],
+                metric=(118.0 - i * 11.5) * 1e9,
+                metric_label="成交额",
+                turnover_pct=3.8 - i * 0.25,
+                amount=(118.0 - i * 11.5) * 1e9,
+                volume=(680.0 - i * 55.0) * 1e4,
+                sector=None,
+                secid=f"90.BK10{20 + i:02d}",
+                lead_name=(
+                    "寒武纪-U",
+                    "科大讯飞",
+                    "东方财富",
+                    "中际旭创",
+                    "宁德时代",
+                    "比亚迪",
+                    "立讯精密",
+                    "隆基绿能",
+                )[i],
+                lead_change_pct=(9.81, 6.45, 2.30, 10.02, 3.12, 4.05, 2.88, 1.75)[i],
+            )
+            for i in range(8)
+        )
+        rank_board_html = build_market_rank_html(
+            snapshot=RankSnapshot(
+                rank_by="amount",
+                rank_by_label="成交额",
+                unit_hint="元",
+                high_first=True,
+                caveat=RANKING_CAVEAT,
+                rows=rank_board_rows,
+                provider="eastmoney",
+                scope="行业板块",
+            ),
+            index_items=idx_items,
+            sparklines={r.code: generic_spark for r in rank_board_rows},
+            sources=("eastmoney",),
+        )
         assert 'data-columns="1"' in rank_amount_html and "沪深A股成交额榜" in rank_amount_html
         assert 'data-columns="2"' in rank_volume_html and "沪深A股成交量榜" in rank_volume_html
         assert "成交量 650.0万手" in rank_volume_html and "数据来源：新浪财经" in rank_volume_html
+        assert "行业板块成交额榜" in rank_board_html and "领涨 寒武纪-U +9.81%" in rank_board_html
         for subdir, label, width, html in (
             (None, "watchlist-3", watchlist_width(3), watch_html),
             (None, "fund", FUND_WIDTH, fund_html),
             (None, "rank-amount", rank_page_width(15), rank_amount_html),
+            (None, "rank-board-industry", rank_page_width(8), rank_board_html),
             (None, "rank-volume-2col", rank_page_width(20), rank_volume_html),
             (None, "overview", OVERVIEW_WIDTH, overview_html),
             (None, "all-weather", WEATHER_WIDTH, weather_html),

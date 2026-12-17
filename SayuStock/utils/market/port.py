@@ -62,6 +62,7 @@ class MarketDataPort(Protocol):
         *,
         limit: int = 20,
         high_first: bool | None = None,
+        board: str | None = None,
     ) -> RankSnapshot | MarketError: ...
 
     async def hotmap(self) -> BoardSnapshot | MarketError: ...

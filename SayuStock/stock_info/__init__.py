@@ -191,15 +191,15 @@ async def send_fund_info(bot: Bot, ev: Event) -> None:
         "成交量榜",
     ),
     block=True,
-    to_ai="""查看当日沪深A股成交额或成交量排行榜图片
+    to_ai="""查看当日个股成交额或成交量排行榜图片（支持全市场、创业板/科创板/北交所/港美股及具体行业概念成分股）
 
-    当用户询问今天成交额排行、成交量排行、成交榜、今日成交额前十/前二十、
-    成交量最大的股票、想看成交额/成交量排行榜图片时调用。
-    默认展示成交额前 15 名；传入「成交量」或「量」可切换成交量榜，可附带条数（1~30）。
+    当用户询问今天个股成交额排行、成交量排行、成交榜、创业板/科创板/北交所/港股/美股成交排行，
+    或查询某个行业/概念（如半导体、人工智能）内成交额/成交量排名前列的股票图片时调用。
+    默认展示沪深A股成交额前 15 名。
 
     Args:
-        text: 可选参数，指定榜单类型（"成交额"/"成交量"，默认成交额）与条数（1~30，默认 15），
-            例如 ""、"成交量"、"成交额 20"、"成交量 10"
+        text: 可选参数，自由组合市场/具体板块名、榜单类型（"成交额"/"成交量"）与条数（1~30，默认 15），
+            例如 ""、"成交量"、"成交额 20"、"创业板 20"、"科创板 成交量 10"、"半导体"、"港股 15"
     """,
 )
 async def send_market_rank(bot: Bot, ev: Event) -> None:
@@ -208,8 +208,42 @@ async def send_market_rank(bot: Bot, ev: Event) -> None:
     if isinstance(parsed, str):
         await bot.send(parsed)
         return
-    rank_by, limit = parsed
-    await bot.send(await draw_market_rank(rank_by, limit=limit))
+    rank_by, limit, board = parsed
+    await bot.send(await draw_market_rank(rank_by, limit=limit, board=board))
+
+
+@sv_market_rank.on_command(
+    (
+        "板块成交排行",
+        "板块成交排行榜",
+        "板块成交榜",
+        "板块成交额排行榜",
+        "板块成交额排行",
+        "板块成交额榜",
+        "板块成交量排行榜",
+        "板块成交量排行",
+        "板块成交量榜",
+    ),
+    block=True,
+    to_ai="""查看当日行业板块、概念板块或地域板块的成交额/成交量排行榜图片
+
+    当用户询问今天哪些行业板块/概念板块/地域板块成交额最大、板块成交量排行、板块成交额排行，
+    或想看不同板块的当日成交排行榜图片时调用。默认展示行业板块成交额前 15 名。
+
+    Args:
+        text: 可选参数，指定板块维度（"行业"/"概念"/"地域"，默认行业）或具体板块名、
+            榜单类型（"成交额"/"成交量"）与条数（1~30，默认 15），
+            例如 ""、"概念"、"概念 成交量 20"、"地域 10"、"半导体"
+    """,
+)
+async def send_board_market_rank(bot: Bot, ev: Event) -> None:
+    logger.info("[SayuStock] 开始执行[板块成交排行]")
+    parsed = parse_rank_command(ev.command, ev.text)
+    if isinstance(parsed, str):
+        await bot.send(parsed)
+        return
+    rank_by, limit, board = parsed
+    await bot.send(await draw_market_rank(rank_by, limit=limit, board=board))
 
 
 @sv_stock_info.on_fullmatch(

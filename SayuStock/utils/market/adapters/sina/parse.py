@@ -10,7 +10,7 @@ from datetime import date, datetime
 
 from .._base import BJ_CODE_PREFIXES
 from .client import PROVIDER
-from ...enums import RankBy, BoardKind, KlinePeriod
+from ...enums import RankBy, BoardKind, AssetClass, KlinePeriod
 from ...errors import MarketError, empty_error, parse_error, unsupported
 from ...models import (
     BREADTH_BANDS,
@@ -984,6 +984,11 @@ def parse_minline_rows(
             price = float(row["p"])
             volume = float(row.get("v") or 0.0)
             avg_price = float(row.get("avg_p") or 0.0)
+            if symbol.asset_class == AssetClass.INDEX:
+                # 指数分时黄线（领先指标）在新浪里位于 lx 字段，与东财 f58 同口径
+                lx_val = _float_obj(row.get("lx"))
+                if lx_val is not None and lx_val > 0:
+                    avg_price = lx_val
         except (KeyError, TypeError, ValueError):
             continue
         if price <= 0:
@@ -1317,12 +1322,81 @@ _SINA_RANK_LABEL: dict[RankBy, str] = {
 }
 
 
+def parse_board_rank_summary(
+    payload: object,
+    *,
+    rank_by: RankBy,
+    high_first: bool,
+    limit: int,
+    scope: str,
+) -> RankSnapshot | MarketError:
+    """newSinaHy / newFLJK 板块汇总表 → 按成交额或成交量排序的 RankSnapshot。"""
+    if rank_by not in (RankBy.AMOUNT, RankBy.VOLUME):
+        return parse_error(f"新浪板块排行不支持 {rank_by.value}", provider=PROVIDER)
+    if not isinstance(payload, Mapping) or not payload:
+        return empty_error("新浪板块汇总为空", provider=PROVIDER)
+
+    parsed: list[tuple[float, str, str, float, float, float, float, str | None, float | None]] = []
+    for node, raw in payload.items():
+        if not isinstance(raw, str):
+            continue
+        parts = raw.split(",")
+        if len(parts) < 10:
+            continue
+        try:
+            price = float(parts[3])
+            change_pct = float(parts[5])
+            volume = float(parts[6])
+            amount = float(parts[7])
+            lead_change = float(parts[9])
+        except (TypeError, ValueError):
+            continue
+        name = parts[1].strip() or str(node)
+        lead_name = parts[12].strip() if len(parts) > 12 else ""
+        metric = amount if rank_by == RankBy.AMOUNT else volume
+        parsed.append((metric, str(node), name, price, change_pct, volume, amount, lead_name or None, lead_change))
+
+    if not parsed:
+        return empty_error("新浪板块排行解析为空", provider=PROVIDER)
+    parsed.sort(key=lambda item: item[0], reverse=high_first)
+    out = tuple(
+        RankRow(
+            rank=idx,
+            code=node,
+            name=name,
+            price=price,
+            change_pct=change_pct,
+            metric=metric,
+            metric_label=_SINA_RANK_LABEL[rank_by],
+            turnover_pct=None,
+            amount=amount,
+            volume=volume,
+            sector=None,
+            lead_name=lead_name,
+            lead_change_pct=lead_change,
+        )
+        for idx, (metric, node, name, price, change_pct, volume, amount, lead_name, lead_change) in enumerate(
+            parsed[:limit], start=1
+        )
+    )
+    return RankSnapshot(
+        rank_by=rank_by.value,
+        rank_by_label=_SINA_RANK_LABEL[rank_by],
+        unit_hint="元" if rank_by == RankBy.AMOUNT else "股",
+        high_first=high_first,
+        caveat=RANKING_CAVEAT,
+        rows=out,
+        scope=scope,
+    )
+
+
 def parse_rank_rows(
     rows: object,
     *,
     rank_by: RankBy,
     high_first: bool,
     limit: int,
+    scope: str | None = None,
 ) -> RankSnapshot | MarketError:
     if not isinstance(rows, list) or not rows:
         return empty_error("新浪排行为空", provider=PROVIDER)
@@ -1363,6 +1437,7 @@ def parse_rank_rows(
         high_first=high_first,
         caveat=RANKING_CAVEAT,
         rows=tuple(out),
+        scope=scope,
     )
 
 

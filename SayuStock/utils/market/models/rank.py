@@ -33,6 +33,9 @@ class RankRow:
     debt_ratio: float | None = None
     revenue_yoy: float | None = None
     roe: float | None = None
+    secid: str | None = None
+    lead_name: str | None = None
+    lead_change_pct: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,3 +48,4 @@ class RankSnapshot:
     rows: tuple[RankRow, ...]
     # 命中数据源 id（eastmoney/tencent/sina），渲染层展示真实来源
     provider: str | None = None
+    scope: str | None = None

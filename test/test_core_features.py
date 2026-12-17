@@ -515,14 +515,19 @@ def test_market_ranking_aliases_and_port_facade(monkeypatch: pytest.MonkeyPatch)
     assert 1 <= QUALITY_RANK_LIMIT <= 100
     assert mr.RANK_SPECS["main_outflow"].default_high_first is False
 
-    assert dmr.parse_rank_command("成交排行", "") == (RankBy.AMOUNT, dmr.DEFAULT_RANK_LIMIT)
-    assert dmr.parse_rank_command("成交量排行榜", "") == (RankBy.VOLUME, dmr.DEFAULT_RANK_LIMIT)
-    assert dmr.parse_rank_command("成交额排行", "前20") == (RankBy.AMOUNT, 20)
-    assert dmr.parse_rank_command("成交排行", "成交量 10") == (RankBy.VOLUME, 10)
-    assert dmr.parse_rank_command("成交排行", "量25") == (RankBy.VOLUME, 25)
-    assert dmr.parse_rank_command("成交排行", "100") == (RankBy.AMOUNT, dmr.MAX_RANK_LIMIT)
+    assert dmr.parse_rank_command("成交排行", "") == (RankBy.AMOUNT, dmr.DEFAULT_RANK_LIMIT, None)
+    assert dmr.parse_rank_command("成交量排行榜", "") == (RankBy.VOLUME, dmr.DEFAULT_RANK_LIMIT, None)
+    assert dmr.parse_rank_command("成交额排行", "前20") == (RankBy.AMOUNT, 20, None)
+    assert dmr.parse_rank_command("成交排行", "成交量 10") == (RankBy.VOLUME, 10, None)
+    assert dmr.parse_rank_command("成交排行", "量25") == (RankBy.VOLUME, 25, None)
+    assert dmr.parse_rank_command("成交排行", "100") == (RankBy.AMOUNT, dmr.MAX_RANK_LIMIT, None)
+    assert dmr.parse_rank_command("板块成交排行", "") == (RankBy.AMOUNT, dmr.DEFAULT_RANK_LIMIT, "行业板块")
+    assert dmr.parse_rank_command("板块成交量排行", "概念 20") == (RankBy.VOLUME, 20, "概念板块")
+    assert dmr.parse_rank_command("成交额排行", "创业板 12") == (RankBy.AMOUNT, 12, "创业板")
+    assert dmr.parse_rank_command("成交额排行", "北交所") == (RankBy.AMOUNT, dmr.DEFAULT_RANK_LIMIT, "北证A")
+    assert dmr.parse_rank_command("成交排行", "半导体板块 成交量 10") == (RankBy.VOLUME, 10, "半导体")
     assert isinstance(dmr.parse_rank_command("成交排行", "0"), str)
-    assert isinstance(dmr.parse_rank_command("成交排行", "贵州茅台"), str)
+    assert isinstance(dmr.parse_rank_command("成交排行", "半导体 人工智能"), str)
 
     bad = asyncio.run(mr.fetch_market_ranking("unknown_xyz", n=5))
     assert bad["ok"] is False and bad["items"] == []
@@ -538,6 +543,7 @@ def test_market_ranking_aliases_and_port_facade(monkeypatch: pytest.MonkeyPatch)
             RankRow(2, "300750", "宁德时代", 240.0, -0.8, 1.2e10, "成交额", 1.1, 1.2e10, 500_000.0, "电池"),
         ),
         provider="eastmoney",
+        scope="沪深A",
     )
     sina_vol_snap = RankSnapshot(
         rank_by="volume",
@@ -547,6 +553,61 @@ def test_market_ranking_aliases_and_port_facade(monkeypatch: pytest.MonkeyPatch)
         caveat=RANKING_CAVEAT,
         rows=(RankRow(1, "601288", "农业银行", 5.2, 0.39, 3.2e8, "成交量", 0.45, 1.66e9, 3.2e8, None),),
         provider="sina",
+        scope="沪深A",
+    )
+    board_snap = RankSnapshot(
+        rank_by="amount",
+        rank_by_label="成交额",
+        unit_hint="元",
+        high_first=True,
+        caveat=RANKING_CAVEAT,
+        rows=(
+            RankRow(
+                1,
+                "BK1036",
+                "半导体",
+                1480.2,
+                4.15,
+                1.18e11,
+                "成交额",
+                3.42,
+                1.18e11,
+                6.5e6,
+                None,
+                secid="90.BK1036",
+                lead_name="寒武纪-U",
+                lead_change_pct=9.81,
+            ),
+            RankRow(
+                2,
+                "new_jsj",
+                "软件开发",
+                1220.0,
+                1.25,
+                8.2e10,
+                "成交额",
+                None,
+                8.2e10,
+                4.2e6,
+                None,
+                lead_name="科大讯飞",
+                lead_change_pct=5.2,
+            ),
+        ),
+        provider="eastmoney",
+        scope="行业板块",
+    )
+    hk_vol_snap = RankSnapshot(
+        rank_by="volume",
+        rank_by_label="成交量",
+        unit_hint="股",
+        high_first=True,
+        caveat=RANKING_CAVEAT,
+        rows=(
+            RankRow(1, "00700", "腾讯控股", 420.0, 1.5, 2.5e7, "成交量", 0.28, 1.05e10, 2.5e7, None, secid="116.00700"),
+        ),
+        provider="eastmoney",
+        scope="港股",
     )
 
     from datetime import datetime as _dt
@@ -584,15 +645,24 @@ def test_market_ranking_aliases_and_port_facade(monkeypatch: pytest.MonkeyPatch)
     class _FakeMarket:
         def __init__(self, result: RankSnapshot | MarketError) -> None:
             self._result = result
+            self.seen_boards: list[str | None] = []
+            self.seen_intraday: list[str] = []
 
         async def rank_list(
-            self, _rb: object, *, limit: int = 20, high_first: bool | None = None
+            self,
+            _rb: object,
+            *,
+            limit: int = 20,
+            high_first: bool | None = None,
+            board: str | None = None,
         ) -> RankSnapshot | MarketError:
             _ = limit, high_first
+            self.seen_boards.append(board)
             return self._result
 
         async def intraday(self, query: str, *, ndays: int = 1) -> IntradaySeries | MarketError:
             _ = ndays
+            self.seen_intraday.append(query)
             if query == "300750":
                 return network_error("分时超时", provider="eastmoney")
             return _ok_series(query, "贵州茅台")
@@ -603,6 +673,11 @@ def test_market_ranking_aliases_and_port_facade(monkeypatch: pytest.MonkeyPatch)
     with patch.object(mr, "get_market", return_value=_FakeMarket(snap)):
         out = asyncio.run(mr.fetch_market_ranking("成交额", n=5))
     assert out["ok"] is True and out["items"][0]["code"] == "600519"
+
+    with patch.object(mr, "get_market", return_value=_FakeMarket(board_snap)):
+        out_board = asyncio.run(mr.fetch_market_ranking("成交额", n=5, board="行业板块"))
+    assert out_board["ok"] is True and out_board["board"] == "行业板块"
+    assert out_board["items"][0]["lead_name"] == "寒武纪-U"
 
     ai_texts: list[str] = []
     rendered_html: list[str] = []
@@ -629,6 +704,22 @@ def test_market_ranking_aliases_and_port_facade(monkeypatch: pytest.MonkeyPatch)
     assert isinstance(res_vol, bytes)
     assert "320.0万手" in ai_texts[-1] and "成交量 320.0万手" in rendered_html[-1]
     assert "数据来源：新浪财经" in rendered_html[-1]
+
+    board_market = _FakeMarket(board_snap)
+    with patch.object(dmr, "get_market", return_value=board_market):
+        with patch("SayuStock.utils.index_quotes.get_market", return_value=board_market):
+            res_board = asyncio.run(dmr.draw_market_rank(RankBy.AMOUNT, limit=10, board="行业板块"))
+    assert isinstance(res_board, bytes)
+    assert board_market.seen_boards == ["行业板块"] and board_market.seen_intraday == ["90.BK1036"]
+    assert "行业板块成交额榜" in rendered_html[-1] and "领涨 寒武纪-U +9.81%" in rendered_html[-1]
+    assert "new_jsj" not in rendered_html[-1] and "领涨:寒武纪-U +9.81%" in ai_texts[-1]
+
+    hk_market = _FakeMarket(hk_vol_snap)
+    with patch.object(dmr, "get_market", return_value=hk_market):
+        with patch("SayuStock.utils.index_quotes.get_market", return_value=hk_market):
+            res_hk = asyncio.run(dmr.draw_market_rank(RankBy.VOLUME, limit=5, board="港股"))
+    assert isinstance(res_hk, bytes) and "成交量 2500.0万股" in rendered_html[-1]
+    assert hk_market.seen_intraday == ["116.00700"]
 
     err_market = _FakeMarket(network_error("行情源不可用", provider="eastmoney"))
     with patch.object(dmr, "get_market", return_value=err_market):

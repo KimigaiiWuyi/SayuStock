@@ -164,11 +164,15 @@ def _row_to_item(row: RankRow) -> dict[str, object]:
         item["revenue_yoy"] = row.revenue_yoy
     if row.roe is not None:
         item["roe"] = row.roe
+    if row.lead_name is not None:
+        item["lead_name"] = row.lead_name
+    if row.lead_change_pct is not None:
+        item["lead_change_pct"] = row.lead_change_pct
     return item
 
 
 def rank_snapshot_to_payload(snap: RankSnapshot) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "ok": True,
         "rank_by": snap.rank_by,
         "rank_by_label": snap.rank_by_label,
@@ -178,6 +182,9 @@ def rank_snapshot_to_payload(snap: RankSnapshot) -> dict[str, object]:
         "caveat": snap.caveat or RANKING_CAVEAT,
         "items": [_row_to_item(r) for r in snap.rows],
     }
+    if snap.scope:
+        payload["board"] = snap.scope
+    return payload
 
 
 async def fetch_market_ranking(
@@ -185,8 +192,9 @@ async def fetch_market_ranking(
     *,
     n: int = 20,
     high_first: bool | None = None,
+    board: str | None = None,
 ) -> dict[str, object]:
-    """经 ``get_market().rank_list`` 拉取排行，返回工具用 dict。"""
+    """经 ``get_market().rank_list`` 拉取排行（支持指定板块/市场），返回工具用 dict。"""
     key = normalize_rank_by(rank_by)
     if key is None:
         return {
@@ -198,10 +206,11 @@ async def fetch_market_ranking(
             "items": [],
         }
     limit = max(1, min(int(n), 50))
+    clean_board = (board or "").strip() or None
     try:
-        result = await get_market().rank_list(RankBy(key), limit=limit, high_first=high_first)
+        result = await get_market().rank_list(RankBy(key), limit=limit, high_first=high_first, board=clean_board)
     except (OSError, TimeoutError, RuntimeError, ValueError, TypeError) as e:
-        logger.warning(f"[market_ranking] rank_list 异常 rank_by={key}: {e}")
+        logger.warning(f"[market_ranking] rank_list 异常 rank_by={key} board={clean_board}: {e}")
         return {
             "ok": False,
             "error": str(e),

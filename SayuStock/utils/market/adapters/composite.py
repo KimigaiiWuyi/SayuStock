@@ -143,8 +143,9 @@ class CompositeMarketData:
         *,
         limit: int = 20,
         high_first: bool | None = None,
+        board: str | None = None,
     ) -> RankSnapshot | MarketError:
-        return await self._equity.rank_list(rank_by, limit=limit, high_first=high_first)
+        return await self._equity.rank_list(rank_by, limit=limit, high_first=high_first, board=board)
 
     async def hotmap(self) -> BoardSnapshot | MarketError:
         return await self._equity.hotmap()

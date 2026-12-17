@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import pandas as pd
 
 from .charts import Scale, bar_width, split_area_paths
-from .palette import UP, BLUE, DOWN, FLAT, GRID, TEXT, AMBER, MUTED, SERIES
+from .palette import UP, BLUE, DOWN, FLAT, GRID, TEXT, AMBER, MUTED, WHITE, SERIES, YELLOW
 from .chart_page import (
     TOP,
     LEFT,
@@ -36,6 +36,7 @@ from .chart_page import (
 from ..utils.constant import ErroText
 from ..utils.time_range import get_session_anchor_date
 from ..utils.render_data import _intraday_day_axis, build_multi_stock_render_data, build_single_stock_render_data
+from ..utils.market.enums import AssetClass
 from ..utils.market.models import Quote, IntradaySeries
 from ..utils.market.display import source_footer
 
@@ -83,10 +84,11 @@ def _intraday_curve(
     scale: Scale,
     color: str,
     *,
+    width: float = 2.1,
     area: bool = False,
 ) -> None:
     line_x, line_y = _split_gaps(dates, xs, values)
-    add_series(panel, line_x, line_y, scale, color, width=2.1, end_dot=True)
+    add_series(panel, line_x, line_y, scale, color, width=width, end_dot=True)
     for i, value in enumerate(line_y):
         if value is not None and (i == 0 or line_y[i - 1] is None) and (i == len(line_y) - 1 or line_y[i + 1] is None):
             panel.dots.append(Dot(line_x[i], scale(value), color, 2.2))
@@ -191,14 +193,42 @@ def prepare_single_intraday(series: IntradaySeries) -> ChartPage | str:
     values = numbers(frame_column(data.df, "percentage_change"))
     if not dates or not any(value is not None for value in values):
         return ErroText["notData"]
+    avg_values = numbers(frame_column(data.df, "avg_percentage_change")) if "avg_percentage_change" in data.df else []
+    avg_prices = numbers(frame_column(data.df, "avg_price")) if "avg_price" in data.df else []
+    has_yellow = len(avg_values) == len(dates) and any(value is not None for value in avg_values)
+    is_index = series.symbol.asset_class == AssetClass.INDEX
+
     xs = plot_x(len(dates), bars=True)
     timeline = _timeline(xs, dates, data.day_tick_positions, data.day_tick_labels)
-    price = Panel("价格走势 · 相对基准", LINE_HEIGHT, [])
+    panel_title = "黄白线走势 · 相对基准" if (has_yellow and is_index) else "价格走势 · 相对基准"
+    quote_price = data.new_price
+    digits = _price_digits(quote_price)
+    panel_legend: list[Legend] = []
+    if has_yellow:
+        last_white_pct = next((v for v in reversed(values) if v is not None), 0.0)
+        last_avg_pair = next(
+            ((px, pct) for px, pct in reversed(list(zip(avg_prices, avg_values, strict=True))) if pct is not None),
+            None,
+        )
+        if last_avg_pair is not None:
+            last_avg_px, last_avg_pct = last_avg_pair
+            if is_index:
+                diff = last_avg_pct - last_white_pct
+                panel_legend = [
+                    Legend("白线(加权)", WHITE, f"{number_text(quote_price, digits)} ({percent_text(last_white_pct)})"),
+                    Legend("黄线(领先)", YELLOW, f"{number_text(last_avg_px, digits)} ({percent_text(last_avg_pct)})"),
+                    Legend("黄白差", _change_color(diff), percent_text(diff)),
+                ]
+            else:
+                panel_legend = [
+                    Legend("白线(现价)", WHITE, f"{number_text(quote_price, digits)} ({percent_text(last_white_pct)})"),
+                    Legend("黄线(均价)", YELLOW, f"{number_text(last_avg_px, digits)} ({percent_text(last_avg_pct)})"),
+                ]
+
+    price = Panel(panel_title, LINE_HEIGHT, [], legend=panel_legend)
     money = Panel("成交额", MONEY_HEIGHT, [], timeline)
     limit = max(data.max_fluctuation * 100 + 1, 1.0)
     scale = panel_scale(price, -limit, limit, lambda value: f"{value:g}%")
-    quote_price = data.new_price
-    digits = _price_digits(quote_price)
     price.right_axis = [
         Tick(tick.pos, number_text(data.open_price * (1 + float(tick.label[:-1]) / 100), digits)) for tick in price.axis
     ]
@@ -207,7 +237,9 @@ def prepare_single_intraday(series: IntradaySeries) -> ChartPage | str:
     price.rules.append(Rule(LEFT, baseline, RIGHT, baseline))
     for panel in (price, money):
         _day_rules(panel, xs, data.day_starts)
-    _intraday_curve(price, dates, xs, values, scale, TEXT, area=True)
+    if has_yellow:
+        _intraday_curve(price, dates, xs, avg_values, scale, YELLOW, width=1.75, area=False)
+    _intraday_curve(price, dates, xs, values, scale, WHITE if has_yellow else TEXT, width=2.1, area=True)
     bar_colors = [UP if color == "red" else DOWN if color == "green" else FLAT for color in data.bar_colors]
     amounts = [
         amount if value is not None else None

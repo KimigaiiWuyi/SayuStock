@@ -767,6 +767,7 @@ def build_single_stock_render_data(series: IntradaySeries) -> SingleStockRenderD
     price_history_pd["dt"] = pd.to_datetime(price_history_pd["datetime"], errors="coerce")
     price_history_pd["price"] = _numeric_series(price_history_pd["price"])
     price_history_pd["money"] = _numeric_series(price_history_pd["money"], fill_value=0)
+    price_history_pd["avg_price"] = _numeric_series(price_history_pd["avg_price"])
     priced_only = _frame_column(price_history_pd, "price").dropna()
     if price_history_pd.empty or priced_only.empty:
         return ErroText["notOpen"]
@@ -780,8 +781,31 @@ def build_single_stock_render_data(series: IntradaySeries) -> SingleStockRenderD
     price_history_pd["percentage_change"] = ((price_history_pd["price"] / open_price) - 1) * 100
 
     price_column = _frame_column(price_history_pd, "price")
+    avg_column = _frame_column(price_history_pd, "avg_price")
+    # 过滤量纲异常或与白线完全重合的占位黄线，避免无黄线源拉爆 Y 轴或叠画重复线
+    avg_valid_mask = (
+        price_column.notna()
+        & avg_column.notna()
+        & (avg_column > 0)
+        & (avg_column >= open_price * 0.2)
+        & (avg_column <= open_price * 5.0)
+    )
+    avg_valid = avg_column.where(avg_valid_mask)
+    diff_series = _bool_mask_series(avg_column, avg_valid_mask) - _bool_mask_series(price_column, avg_valid_mask)
+    has_distinct_avg = bool(avg_valid_mask.any() and float(diff_series.abs().max()) > 1e-6)
+    if has_distinct_avg:
+        price_history_pd["avg_price"] = avg_valid
+        price_history_pd["avg_percentage_change"] = ((avg_valid / open_price) - 1) * 100
+    else:
+        price_history_pd["avg_percentage_change"] = np.nan
+
     max_price = float(priced_only.max())
     min_price = float(priced_only.min())
+    if has_distinct_avg:
+        avg_only = avg_valid.dropna()
+        if not avg_only.empty:
+            max_price = max(max_price, float(avg_only.max()))
+            min_price = min(min_price, float(avg_only.min()))
     max_fluctuation = max((max_price - open_price) / open_price, (open_price - min_price) / open_price)
     if pd.isna(max_fluctuation) or max_fluctuation <= 0:
         max_fluctuation = 0.01
