@@ -11,6 +11,14 @@
         "need_admin": false
       },
       {
+        "name": "成交排行",
+        "desc": "当日沪深A股成交额/成交量排行榜（支持成交额排行/成交量排行及条数）",
+        "eg": "成交额排行 20",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
         "name": "全天候板块",
         "desc": "全球股市/大宗商品/外汇/加密货币综合行情",
         "eg": "全天候",

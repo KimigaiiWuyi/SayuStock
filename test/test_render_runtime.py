@@ -39,11 +39,14 @@ from SayuStock.utils.market.enums import BoardKind, ValueKind, AssetClass, Kline
 from SayuStock.utils.market.errors import MarketError, not_found
 from SayuStock.utils.market.models import (
     BREADTH_BANDS,
+    RANKING_CAVEAT,
     Bar,
     Quote,
+    RankRow,
     BoardRow,
     SymbolRef,
     KlineSeries,
+    RankSnapshot,
     BoardSnapshot,
     IntradayPoint,
     IntradaySeries,
@@ -55,6 +58,7 @@ from SayuStock.stock_stockinfo.data import CloudMapDataResult
 from SayuStock.utils.market.display import DisplayItem
 from SayuStock.utils.trade_kline_svg import TradePoint, build_trade_kline_svg
 from SayuStock.utils.all_weather_html import CSS_WIDTH as WEATHER_WIDTH, _session_tracks, build_all_weather_html
+from SayuStock.utils.market_rank_html import rank_page_width, build_market_rank_html
 from SayuStock.stock_ai.forecast_chart import draw_forecast_chart
 from SayuStock.utils.fund_holdings_html import PAGE_W as FUND_WIDTH, FundHoldingRow, build_fund_holdings_html
 from SayuStock.utils.paper_holdings_html import (
@@ -683,9 +687,125 @@ def test_chart_and_card_gallery_render_with_evidence() -> None:
             index_items=paper_index,
         )
         assert 'class="mood"' in paper_html and 'class="mood"' in paper_empty_html
+        rank_rows_15 = tuple(
+            RankRow(
+                rank=i + 1,
+                code=f"600{100 + i:03d}",
+                name=(
+                    "东方财富",
+                    "中际旭创",
+                    "宁德时代",
+                    "贵州茅台",
+                    "中芯国际",
+                    "工业富联",
+                    "寒武纪-U",
+                    "新易盛",
+                    "中信证券",
+                    "比亚迪",
+                    "立讯精密",
+                    "海光信息",
+                    "紫金矿业",
+                    "招商银行",
+                    "中国平安",
+                )[i],
+                price=24.5 + i * 11.3,
+                change_pct=(
+                    4.82,
+                    7.35,
+                    -1.64,
+                    0.85,
+                    3.12,
+                    -2.45,
+                    9.81,
+                    5.10,
+                    -0.35,
+                    1.42,
+                    0.0,
+                    -3.28,
+                    2.15,
+                    0.64,
+                    -1.05,
+                )[i],
+                metric=(18.6 - i * 0.9) * 1e9,
+                metric_label="成交额",
+                turnover_pct=1.8 + i * 0.45,
+                amount=(18.6 - i * 0.9) * 1e9,
+                volume=(320.0 - i * 15.0) * 1e4,
+                sector=(
+                    "证券",
+                    "通信设备",
+                    "电池",
+                    "白酒",
+                    "半导体",
+                    "消费电子",
+                    "半导体",
+                    "通信设备",
+                    "证券",
+                    "汽车整车",
+                    "消费电子",
+                    "半导体",
+                    "贵金属",
+                    "银行",
+                    "保险",
+                )[i],
+            )
+            for i in range(15)
+        )
+        rank_amount_snap = RankSnapshot(
+            rank_by="amount",
+            rank_by_label="成交额",
+            unit_hint="元",
+            high_first=True,
+            caveat=RANKING_CAVEAT,
+            rows=rank_rows_15,
+            provider="eastmoney",
+        )
+        rank_amount_html = build_market_rank_html(
+            snapshot=rank_amount_snap,
+            index_items=idx_items,
+            sparklines={r.code: generic_spark for r in rank_rows_15},
+            sources=("eastmoney",),
+        )
+        rank_rows_20 = tuple(
+            RankRow(
+                rank=i + 1,
+                code=f"00{2000 + i:04d}",
+                name=f"放量示例{i + 1}",
+                price=8.5 + i * 0.9,
+                change_pct=((i % 7) - 3) * 1.35,
+                metric=(6.5 - i * 0.22) * 1e8,
+                metric_label="成交量",
+                turnover_pct=4.2 + i * 0.3,
+                amount=(5.8 - i * 0.2) * 1e9,
+                volume=(6.5 - i * 0.22) * 1e8,
+                sector=None,
+            )
+            for i in range(20)
+        )
+        rank_volume_snap = RankSnapshot(
+            rank_by="volume",
+            rank_by_label="成交量",
+            unit_hint="股",
+            high_first=True,
+            caveat=RANKING_CAVEAT,
+            rows=rank_rows_20,
+            provider="sina",
+        )
+        rank_volume_html = build_market_rank_html(
+            snapshot=rank_volume_snap,
+            index_items=idx_items,
+            sparklines={r.code: generic_spark for r in rank_rows_20[:-1]},
+            sources=("sina",),
+            failures=[Failure("放量示例20(002019)", "分时接口超时")],
+        )
+        assert 'data-columns="1"' in rank_amount_html and "沪深A股成交额榜" in rank_amount_html
+        assert 'data-columns="2"' in rank_volume_html and "沪深A股成交量榜" in rank_volume_html
+        assert "成交量 650.0万手" in rank_volume_html and "数据来源：新浪财经" in rank_volume_html
         for subdir, label, width, html in (
             (None, "watchlist-3", watchlist_width(3), watch_html),
             (None, "fund", FUND_WIDTH, fund_html),
+            (None, "rank-amount", rank_page_width(15), rank_amount_html),
+            (None, "rank-volume-2col", rank_page_width(20), rank_volume_html),
             (None, "overview", OVERVIEW_WIDTH, overview_html),
             (None, "all-weather", WEATHER_WIDTH, weather_html),
             ("extras", "paper-holdings", PAPER_HOLDINGS_WIDTH, paper_html),

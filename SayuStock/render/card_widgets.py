@@ -112,6 +112,8 @@ class QuoteRow:
     ext_label: str = ""
     ext_change: str = ""
     ext_tone: str = "flat"
+    rank: int | None = None
+    weight_label: str = "占比"
 
 
 def watch_quote_row(quote: Quote, code: str, spark: str = "") -> QuoteRow:

@@ -24,11 +24,13 @@ from .etf_compare import (
 from .draw_my_info import draw_my_stock_img
 from .draw_fund_info import draw_fund_info
 from .draw_etf_compare import draw_etf_search, draw_etf_comparison
+from .draw_market_rank import draw_market_rank, parse_rank_command
 
 sv_stock_info = SV("大盘概览")
 sv_my_stock = SV("我的自选")
 sv_fund_info = SV("基金持仓信息")
 sv_etf_compare = SV("场内基金对比")
+sv_market_rank = SV("成交排行")
 
 _SEARCH_TTL = 600.0
 _SEARCH_LIMIT = 128
@@ -174,6 +176,40 @@ async def send_fund_info(bot: Bot, ev: Event) -> None:
     logger.info("[SayuStock] 开始执行[基金持仓信息]")
     im = await draw_fund_info(ev.text.strip())
     await bot.send(im)
+
+
+@sv_market_rank.on_command(
+    (
+        "成交排行",
+        "成交排行榜",
+        "成交榜",
+        "成交额排行榜",
+        "成交额排行",
+        "成交额榜",
+        "成交量排行榜",
+        "成交量排行",
+        "成交量榜",
+    ),
+    block=True,
+    to_ai="""查看当日沪深A股成交额或成交量排行榜图片
+
+    当用户询问今天成交额排行、成交量排行、成交榜、今日成交额前十/前二十、
+    成交量最大的股票、想看成交额/成交量排行榜图片时调用。
+    默认展示成交额前 15 名；传入「成交量」或「量」可切换成交量榜，可附带条数（1~30）。
+
+    Args:
+        text: 可选参数，指定榜单类型（"成交额"/"成交量"，默认成交额）与条数（1~30，默认 15），
+            例如 ""、"成交量"、"成交额 20"、"成交量 10"
+    """,
+)
+async def send_market_rank(bot: Bot, ev: Event) -> None:
+    logger.info("[SayuStock] 开始执行[成交排行]")
+    parsed = parse_rank_command(ev.command, ev.text)
+    if isinstance(parsed, str):
+        await bot.send(parsed)
+        return
+    rank_by, limit = parsed
+    await bot.send(await draw_market_rank(rank_by, limit=limit))
 
 
 @sv_stock_info.on_fullmatch(

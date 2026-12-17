@@ -35,6 +35,15 @@ body { margin: 0; }
 .bar.failed { background: {{ rgba(AMBER, 0.15) }}; border-color: {{ rgba(YELLOW, 0.55) }}; }
 .q-identity { flex: 1; min-width: 0; overflow: hidden; }
 .q-name-row { min-width: 0; width: 100%; }
+.q-rank {
+  margin-right: 7px; min-width: 24px; height: 22px; padding: 0 6px; border-radius: 5px;
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  font-size: 12px; font-weight: 750; color: {{ TEXT_SOFT }};
+  background: {{ rgba(FLAT, 0.14) }}; border: 1px solid {{ rgba(FLAT, 0.28) }};
+}
+.q-rank.top {
+  color: {{ SKY }}; background: {{ rgba(BLUE, 0.20) }}; border-color: {{ rgba(BLUE, 0.45) }};
+}
 .q-name {
   flex: 0 1 auto; min-width: 0; font-size: 20px; font-weight: 700; color: {{ TEXT }};
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
