@@ -1,50 +1,18 @@
 {
   "大盘行情": {
-    "desc": "查看大盘整体与板块分布情况",
+    "desc": "大盘指数、热力云图、成交榜单与全球市场",
     "data": [
       {
         "name": "大盘概览",
-        "desc": "主要指数行情、涨跌分布、成交额",
+        "desc": "主要指数行情、涨跌分布、两市成交额与领涨板块",
         "eg": "大盘概览",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
-        "name": "成交排行",
-        "desc": "当日个股成交额/成交量前20单列榜（支持创业板/科创板/港美股/具体行业概念）",
-        "eg": "成交额排行 创业板 20",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "板块成交排行",
-        "desc": "行业/概念/地域板块当日成交额或成交量前排与后排双列榜",
-        "eg": "板块成交量排行 概念 10",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "全天候板块",
-        "desc": "全球股市/大宗商品/外汇/加密货币综合行情",
-        "eg": "全天候",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "IPO日历",
-        "desc": "A股/港股/美股新股发行与上市日历（T-2至T+7，可筛选市场）",
-        "eg": "IPO日历 美股",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
         "name": "大盘云图",
-        "desc": "行业板块涨跌分布热力图（可筛选板块）",
+        "desc": "A股/美股行业板块涨跌分布热力图（可筛选板块）",
         "eg": "大盘云图",
         "need_ck": false,
         "need_sk": false,
@@ -52,7 +20,7 @@
       },
       {
         "name": "行业云图",
-        "desc": "指定行业板块涨跌分布（需后跟行业名）",
+        "desc": "指定申万行业板块涨跌分布热力图",
         "eg": "板块云图 半导体",
         "need_ck": false,
         "need_sk": false,
@@ -60,20 +28,52 @@
       },
       {
         "name": "概念云图",
-        "desc": "指定概念板块涨跌分布（需后跟概念名）",
+        "desc": "指定概念板块成分股涨跌分布热力图",
         "eg": "概念云图 人工智能",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "成交排行",
+        "desc": "当日个股成交额/成交量前排榜（支持板块/港美股）",
+        "eg": "成交额排行 创业板",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "板块排行",
+        "desc": "行业/概念/地域板块当日成交额或成交量双列榜",
+        "eg": "板块成交排行 概念",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "全天候",
+        "desc": "全球股市、大宗商品、国债、外汇与加密货币概览",
+        "eg": "全天候",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "IPO日历",
+        "desc": "A股/港股/美股新股发行与上市日历（可筛选市场）",
+        "eg": "IPO日历 美股",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       }
     ]
   },
-  "个股查询": {
-    "desc": "支持分时/五日分时/日K/周K/月K/季K/年K，多股可空格分隔",
+  "个股与对比": {
+    "desc": "分时、五日、多周期K线与横向走势/估值对比",
     "data": [
       {
-        "name": "个股",
-        "desc": "查询个股分时图（默认）",
+        "name": "个股分时",
+        "desc": "查询个股当日分时图（支持多股空格分隔及板块展开）",
         "eg": "个股 证券ETF",
         "need_ck": false,
         "need_sk": false,
@@ -81,113 +81,76 @@
       },
       {
         "name": "五日分时",
-        "desc": "查询个股五日分时图（分时线，不是K线）",
-        "eg": "个股 五日 贵州茅台",
+        "desc": "查询个股五日分时线（美股支持盘前盘后）",
+        "eg": "个股 五日 茅台",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
-        "name": "日K",
-        "desc": "查询个股日K线",
-        "eg": "个股 日k 白酒ETF",
+        "name": "K线走势",
+        "desc": "支持日K/周K/月K/季K/年K及分钟K线走势",
+        "eg": "个股 日k 茅台",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
-      {
-        "name": "周K",
-        "desc": "查询个股周K线",
-        "eg": "个股 周k 医药ETF",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "月K",
-        "desc": "查询个股月K线",
-        "eg": "个股 月k 沪深300",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "我的个股",
-        "desc": "查看自选股当日分时图（最多5只）",
-        "eg": "我的个股",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      }
-    ]
-  },
-  "对比工具": {
-    "desc": "多只股票横向对比，可指定时间范围",
-    "data": [
       {
         "name": "对比个股",
-        "desc": "多股涨跌幅对比（板块名自动展开为成分股；场外基金走净值增长率）",
-        "eg": "对比个股 720001 510300",
+        "desc": "多股/板块/场外基金涨跌幅走势对比",
+        "eg": "对比个股 白酒 医药",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
-        "name": "对比时间",
-        "desc": "指定时间范围的对比（年初至今/最近一年/具体日期）",
-        "eg": "对比个股 年初至今 白酒ETF 医药ETF",
+        "name": "区间对比",
+        "desc": "指定时间范围对比（年初至今/最近一年/具体日期）",
+        "eg": "对比个股 年初至今",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
         "name": "市盈率对比",
-        "desc": "多股 PE 历史走势对比（默认近三年）",
-        "eg": "市盈率对比 600000 000001",
+        "desc": "多股或板块 PE 历史估值曲线对比（默认近三年）",
+        "eg": "市盈率对比 茅台",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
         "name": "市净率对比",
-        "desc": "多股 PB 历史走势对比（默认近三年）",
-        "eg": "市净率对比 600000 000001",
+        "desc": "多股或板块 PB 历史估值曲线对比（默认近三年）",
+        "eg": "市净率对比 银行",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
         "name": "股息率对比",
-        "desc": "多股滚动12月股息率历史对比",
-        "eg": "股息率对比 600000 000001",
+        "desc": "多股或板块滚动12月股息率历史曲线对比",
+        "eg": "股息率对比 银行",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       }
     ]
   },
-  "基金持仓": {
-    "desc": "查询基金重仓股与分布",
+  "基金与ETF": {
+    "desc": "公募重仓股分布与场内ETF申赎篮子反查对比",
     "data": [
       {
         "name": "基金持仓",
-        "desc": "查询基金持仓股票分布",
+        "desc": "查询基金/ETF 重仓股与持仓分布（别名：持仓分布）",
         "eg": "基金持仓 000001",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
-        "name": "持仓分布",
-        "desc": "同上，查询基金持仓股票分布",
-        "eg": "持仓分布 沪深300ETF",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
         "name": "ETF找股",
-        "desc": "按股票找 ETF 主题，核验当日申赎篮子",
+        "desc": "按目标股反查持有它的场内ETF主题与当日权重",
         "eg": "ETF找股 工业富联",
         "need_ck": false,
         "need_sk": false,
@@ -195,7 +158,7 @@
       },
       {
         "name": "ETF展开",
-        "desc": "对比最近一次找股结果中的指定主题",
+        "desc": "展开最近一次ETF找股结果中的指定主题对比",
         "eg": "ETF展开 通信与5G",
         "need_ck": false,
         "need_sk": false,
@@ -203,8 +166,8 @@
       },
       {
         "name": "ETF对比",
-        "desc": "并排比较重点股和申万二级行业权重",
-        "eg": "ETF对比 515170 516900 159843 159862 关注 贵州茅台",
+        "desc": "并排对比多只ETF重点股及申万二级行业权重",
+        "eg": "ETF对比 515170",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
@@ -212,32 +175,8 @@
     ]
   },
   "自选管理": {
-    "desc": "维护个人的自选/持仓股票池",
+    "desc": "维护个人自选股池，一键查看行情与分时",
     "data": [
-      {
-        "name": "添加自选",
-        "desc": "添加股票到自选（支持股票/名称/板块/VIX，多个用空格分隔）",
-        "eg": "添加自选 600000 贵州茅台",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "删除自选",
-        "desc": "从自选中删除股票（多个用空格分隔）",
-        "eg": "删除自选 600000 贵州茅台",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "清空自选",
-        "desc": "一键清空当前账户的全部自选（需确认）",
-        "eg": "清空自选",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
       {
         "name": "我的自选",
         "desc": "查看自选股当日行情概览（价格/涨跌幅/换手/成交额）",
@@ -247,21 +186,37 @@
         "need_admin": false
       },
       {
-        "name": "持仓分析",
-        "desc": "自选或指定股票综合分析出图（技术/新闻/情绪/资金/基本面）；结果会@你。默认每日1次",
-        "eg": "持仓分析",
+        "name": "我的个股",
+        "desc": "查看自选股当日分时行情图（最多5只）",
+        "eg": "我的个股",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "添加自选",
+        "desc": "添加股票/板块/VIX到自选（多个用空格分隔）",
+        "eg": "添加自选 600000",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "移除自选",
+        "desc": "删除指定自选股或一键清空全部自选（需确认）",
+        "eg": "删除/清空自选",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       }
     ]
   },
-  "交易分析": {
-    "desc": "技术分析、交易卡片、自动选股、组合行业集中度",
+  "分析与预测": {
+    "desc": "技术面评分、交易卡片、条件选股与AI走势预测",
     "data": [
       {
         "name": "技术分析",
-        "desc": "技术面评分与信号（默日K，可周/月/分钟）",
+        "desc": "技术面综合评分、趋势/动量/量能与信号风险",
         "eg": "技术分析 茅台",
         "need_ck": false,
         "need_sk": false,
@@ -269,7 +224,7 @@
       },
       {
         "name": "股票卡片",
-        "desc": "单股一页纸：盘口+技术+财务+行业",
+        "desc": "单股一页纸交易卡片：盘口+技术+财务+行业",
         "eg": "股票卡片 600519",
         "need_ck": false,
         "need_sk": false,
@@ -277,70 +232,44 @@
       },
       {
         "name": "自动选股",
-        "desc": "条件筛选(市值池约前2000)；行业/概念二选一",
-        "eg": "自动选股 市值50-200 PE<30 涨跌幅>2",
+        "desc": "按市值/PE/涨跌幅/换手/行业或概念自动筛选",
+        "eg": "自动选股 PE<30",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       },
       {
         "name": "组合体检",
-        "desc": "自选/给定组合的行业集中度风险",
+        "desc": "自选或指定组合的行业集中度与风险评估",
         "eg": "组合体检",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
-      }
-    ]
-  },
-  "AI智能": {
-    "desc": "使用 Kronos 模型对个股未来走势进行预测",
-    "data": [
+      },
+      {
+        "name": "持仓分析",
+        "desc": "多维综合分析出图（技术/新闻/情绪/资金/基本面）",
+        "eg": "持仓分析",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
       {
         "name": "模型预测",
-        "desc": "对单只股票/ETF 跑 Kronos AI 走势预测（约3分钟）",
+        "desc": "使用 Kronos AI 模型对个股/ETF 走势进行预测",
         "eg": "模型预测 600000",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
-      },
-      {
-        "name": "AI预测",
-        "desc": "同上，模型预测的别名",
-        "eg": "AI预测 贵州茅台",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
       }
     ]
   },
-  "新闻订阅": {
-    "desc": "财经快讯推送（仅群聊，命令名仍是订阅雪球新闻）",
-    "data": [
-      {
-        "name": "订阅雪球新闻",
-        "desc": "开启财经快讯自动推送",
-        "eg": "订阅雪球新闻",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      },
-      {
-        "name": "取消订阅雪球新闻",
-        "desc": "关闭当前会话的财经快讯推送",
-        "eg": "取消订阅雪球新闻",
-        "need_ck": false,
-        "need_sk": false,
-        "need_admin": false
-      }
-    ]
-  },
-  "模拟盘": {
-    "desc": "AI 模拟盘只读查询（建盘/策略等管理命令见文档）",
+  "AI模拟盘": {
+    "desc": "AI 自主交易模拟盘持仓、买卖点、流水与战绩",
     "data": [
       {
         "name": "模拟盘自选",
-        "desc": "查看模拟盘持仓简图（今日涨跌/持仓收益/分时）；省略盘名则默认盘；带股票则出该票日 K 买卖点图",
+        "desc": "查看模拟盘持仓卡片图（带股票则出日K买卖点）",
         "eg": "模拟盘自选",
         "need_ck": false,
         "need_sk": false,
@@ -348,24 +277,135 @@
       },
       {
         "name": "模拟盘买卖点",
-        "desc": "单票日 K + 四态买卖点标注图；省略股票为该盘最近成交的票",
-        "eg": "模拟盘买卖点 长江电力",
+        "desc": "单票日K与四态买卖点标注图（省略则取最近成交）",
+        "eg": "模拟盘买卖点 茅台",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "模拟盘记录",
+        "desc": "查看模拟盘最近20笔交易流水与复盘记录",
+        "eg": "模拟盘记录",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": false
+      },
+      {
+        "name": "模拟盘汇总",
+        "desc": "整盘战绩汇总图：净值曲线、月度盈亏与按票统计",
+        "eg": "模拟盘汇总",
         "need_ck": false,
         "need_sk": false,
         "need_admin": false
       }
     ]
   },
-  "其他": {
-    "desc": "帮助与状态",
+  "群管与订阅": {
+    "desc": "仅群主/管理员可用：快讯订阅、宏观事件与模拟盘管理",
+    "pm": 3,
     "data": [
       {
-        "name": "帮助",
-        "desc": "查看本帮助图片",
-        "eg": "帮助",
+        "name": "财经快讯",
+        "desc": "开启或关闭当前群聊的 7x24 财经快讯自动推送",
+        "eg": "订阅/取消雪球新闻",
         "need_ck": false,
         "need_sk": false,
-        "need_admin": false
+        "need_admin": true
+      },
+      {
+        "name": "宏观事件",
+        "desc": "查看AI跟踪的宏观重大事件（支持 宏观事件刷新）",
+        "eg": "宏观事件",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "模拟盘创建",
+        "desc": "新建命名模拟盘或执行 模拟盘初始化",
+        "eg": "模拟盘创建 盘名",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "模拟盘列表",
+        "desc": "列出全部模拟盘名称、策略、状态与现金",
+        "eg": "模拟盘列表",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "模拟盘查看",
+        "desc": "查看单盘账户视图、模拟盘收益或 模拟盘排行",
+        "eg": "模拟盘查看 盘名",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "模拟盘策略",
+        "desc": "查看可用策略列表或 模拟盘策略切换",
+        "eg": "模拟盘策略列表",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "模拟盘启停",
+        "desc": "停用/启用/改名或删除指定模拟盘账户",
+        "eg": "模拟盘停用 盘名",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "模拟盘订阅",
+        "desc": "订阅/退订本群的模拟盘成交播报与推送列表",
+        "eg": "模拟盘订阅 盘名",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      }
+    ]
+  },
+  "主人运维": {
+    "desc": "仅 Bot 主人可用：模拟盘账本自愈、假期修复与压测",
+    "pm": 0,
+    "data": [
+      {
+        "name": "模拟盘对账",
+        "desc": "修复幽灵仓、已实现盈亏、净值与播报路由",
+        "eg": "模拟盘对账",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "假期诊断",
+        "desc": "诊断或还原非交易日异常数据（模拟盘假期还原）",
+        "eg": "模拟盘假期诊断",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "模拟盘清盘",
+        "desc": "清空模拟盘全部账本数据",
+        "eg": "模拟盘清盘",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
+      },
+      {
+        "name": "模拟盘压测",
+        "desc": "执行端到端模拟盘 Agent 建账与决策链路测试",
+        "eg": "模拟盘模拟测试",
+        "need_ck": false,
+        "need_sk": false,
+        "need_admin": true
       }
     ]
   }

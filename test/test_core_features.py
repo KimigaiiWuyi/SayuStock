@@ -875,3 +875,64 @@ def test_agent_nodes_routing_domain_prefixes(monkeypatch: pytest.MonkeyPatch) ->
         ("执行宏观事件刷新", "macro_event_agent"),
     ):
         assert node_reg.match_capability_node(domain_query) == expected_node, domain_query
+
+
+def test_stock_help_assets_and_schema() -> None:
+    """帮助图浅/暗双主题静态资源、配置项、help.json 与缓存穿透契约校验。"""
+    import json
+    import importlib
+    from pathlib import Path
+    from unittest.mock import AsyncMock, patch
+
+    from SayuStock.stock_config.config_default import CONFIG_DEFAULT
+
+    help_mod = importlib.import_module("SayuStock.stock_help.get_help")
+
+    assert CONFIG_DEFAULT["help_dark_mode"].data is False
+
+    root = Path(__file__).resolve().parent.parent
+    help_dir = root / "SayuStock" / "stock_help"
+    assert (root / "ICON.png").is_file()
+
+    help_data = json.loads((help_dir / "help.json").read_text(encoding="utf-8"))
+    assert len(help_data) == help_mod.CAG_BG_COUNT
+
+    for mode_key, spec in help_mod.THEME_SPECS.items():
+        for name in ("banner_bg.jpg", "bg.jpg", "item.png", "footer.png", "plugin_icon.png"):
+            assert (spec.texture_dir / name).is_file(), f"{mode_key}:{name}"
+        for idx in range(len(help_data)):
+            assert (spec.texture_dir / f"cag_bg_{idx}.png").is_file(), f"{mode_key}:cag_bg_{idx}.png"
+        assert (spec.icon_dir / "通用.png").is_file(), f"{mode_key}:通用.png"
+        for cag_name, cag in help_data.items():
+            assert isinstance(cag["desc"], str) and cag["desc"], cag_name
+            assert isinstance(cag["data"], list) and cag["data"], cag_name
+            for item in cag["data"]:
+                cmd_name = item["name"]
+                assert isinstance(cmd_name, str) and cmd_name
+                assert isinstance(item["eg"], str) and item["eg"]
+                assert (spec.icon_dir / f"{cmd_name}.png").is_file(), f"{mode_key}: missing icon for {cmd_name}"
+
+    # 运行期切换浅/暗色模式应自动穿透 help_cache，同模式二次调用走缓存
+    help_mod._LAST_RENDERED_SIGNATURE.clear()
+    fake_cache: dict[str, int] = {"SayuStock": 1}
+    calls: list[dict[str, object]] = []
+
+    async def _fake_get_new_help(**kwargs: object) -> bytes:
+        calls.append(kwargs)
+        fake_cache["SayuStock"] = 1
+        return b"jpg"
+
+    with (
+        patch.object(help_mod, "help_cache", fake_cache),
+        patch.object(help_mod, "get_new_help", AsyncMock(side_effect=_fake_get_new_help)),
+    ):
+        asyncio.run(help_mod.get_help(pm=6, dark_mode=False, plugin_prefix="a"))
+        asyncio.run(help_mod.get_help(pm=6, dark_mode=False, plugin_prefix="a"))
+        asyncio.run(help_mod.get_help(pm=6, dark_mode=True, plugin_prefix="a"))
+        asyncio.run(help_mod.get_help(pm=6, dark_mode=True, plugin_prefix="a"))
+
+    assert calls[0]["help_mode"] == "light" and calls[0]["enable_cache"] is False
+    assert calls[1]["help_mode"] == "light" and calls[1]["enable_cache"] is True
+    assert calls[2]["help_mode"] == "dark" and calls[2]["enable_cache"] is False
+    assert calls[3]["help_mode"] == "dark" and calls[3]["enable_cache"] is True
+    assert calls[2]["icon_path"] == help_mod.THEME_SPECS["dark"].icon_dir

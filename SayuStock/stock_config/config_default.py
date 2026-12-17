@@ -27,6 +27,11 @@ CONFIG_DEFAULT: Dict[str, GSC] = {
         "供模拟盘与持仓分析读取。关闭后仍可手动发「宏观事件刷新」。",
         True,
     ),
+    "help_dark_mode": GsBoolConfig(
+        "帮助图暗色模式",
+        "默认关闭，使用浅色漫画纸主题；开启后切换为暗色漫画手账主题；网页控制台修改后立即生效，无需重启",
+        False,
+    ),
     "mapcloud_viewport": GsIntConfig(
         "大盘云图分辨率",
         "截图的大盘云图分辨率",
