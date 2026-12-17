@@ -1,4 +1,4 @@
-"""Presentation adapter for dual-column daily trading volume / turnover rankings."""
+"""Presentation adapter for daily trading volume / turnover rankings (single-column stocks, dual-column boards)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from ..render.card_widgets import (
 
 PAGE_W = SINGLE_WIDTH
 DOUBLE_RANK_WIDTH = 1240
-TWO_COLUMNS_FROM = 16
 SPARK_W = 100.0
 SPARK_H = 42.0
 
@@ -30,10 +29,9 @@ _BOARD_LIST_SCOPES = frozenset({"行业板块", "概念板块", "地域板块"})
 _SHARE_UNIT_SCOPES = frozenset({"港股", "美股", "中概股", "中国概念股"})
 
 
-def rank_page_width(row_count: int, *, dual_panel: bool = True) -> int:
-    if dual_panel:
-        return DOUBLE_RANK_WIDTH
-    return DOUBLE_RANK_WIDTH if row_count >= TWO_COLUMNS_FROM else SINGLE_WIDTH
+def rank_page_width(row_count: int = 0, *, dual_panel: bool = False) -> int:
+    _ = row_count
+    return DOUBLE_RANK_WIDTH if dual_panel else SINGLE_WIDTH
 
 
 def is_board_list_scope(scope: str | None) -> bool:
@@ -231,18 +229,18 @@ def build_market_rank_html(
     sparklines: dict[str, str] | None = None,
     sources: Sequence[str | None] = (),
     failures: Sequence[Failure] = (),
-    dual_panel: bool = True,
+    dual_panel: bool | None = None,
 ) -> str:
     is_volume = _is_volume_rank(snapshot.rank_by)
     board_list = is_board_list_scope(snapshot.scope)
+    use_dual = (bottom_snapshot is not None) if dual_panel is None else dual_panel
     rows = snapshot.rows
-    bottom_rows = bottom_snapshot.rows if bottom_snapshot is not None else ()
+    bottom_rows = bottom_snapshot.rows if (use_dual and bottom_snapshot is not None) else ()
     average = rank_average_change(rows)
     eyebrow = "当日板块成交排行" if board_list else "当日成交排行"
     title = rank_scope_title(snapshot.scope, is_volume=is_volume)
     metric_name = "成交量" if is_volume else "成交额"
     prefix = "板块" if board_list else ""
-    total_count = len(rows) + len(bottom_rows)
     warning_title = f"⚠ {len(failures)} 项数据获取异常（已保留可用榜单）" if failures else ""
 
     top_quote_rows = [
@@ -252,7 +250,7 @@ def build_market_rank_html(
             is_board_list=board_list,
             scope=snapshot.scope,
             unit_hint=snapshot.unit_hint,
-            two_columns=dual_panel or len(rows) >= TWO_COLUMNS_FROM,
+            two_columns=use_dual,
             sparklines=sparklines,
             is_bottom=False,
         )
@@ -260,12 +258,12 @@ def build_market_rank_html(
     ]
     all_providers = (
         snapshot.provider,
-        bottom_snapshot.provider if bottom_snapshot is not None else None,
+        bottom_snapshot.provider if (use_dual and bottom_snapshot is not None) else None,
         *sources,
         *(i.provider for i in index_items),
     )
 
-    if dual_panel:
+    if use_dual:
         bot_unit = bottom_snapshot.unit_hint if bottom_snapshot is not None else snapshot.unit_hint
         bot_scope = (bottom_snapshot.scope if bottom_snapshot is not None else None) or snapshot.scope
         bottom_quote_rows = [
@@ -336,8 +334,8 @@ def build_market_rank_html(
         section_title=section_title,
         section_note=section_note,
         source=source_footer(*all_providers),
-        width=rank_page_width(total_count, dual_panel=False),
-        two_columns=len(rows) >= TWO_COLUMNS_FROM,
+        width=rank_page_width(len(rows), dual_panel=False),
+        two_columns=False,
         failures=failures,
         warning_title=warning_title,
     )

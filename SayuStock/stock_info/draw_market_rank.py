@@ -1,4 +1,4 @@
-"""当日成交额 / 成交量排行榜出图与 AI 文本输出（双列展示前排与后排，支持分板块）。"""
+"""当日成交额 / 成交量排行榜出图与 AI 文本输出（个股单列前排，板块双列前后排）。"""
 
 from __future__ import annotations
 
@@ -19,21 +19,24 @@ from ..utils.market_rank_html import (
     SPARK_H,
     SPARK_W,
     DOUBLE_RANK_WIDTH,
+    rank_page_width,
     rank_scope_title,
     format_rank_amount,
     format_rank_volume,
+    is_board_list_scope,
     rank_average_change,
     build_market_rank_html,
 )
 
-DEFAULT_RANK_LIMIT = 10
+DEFAULT_RANK_LIMIT = 20
+DEFAULT_BOARD_RANK_LIMIT = 10
 MIN_RANK_LIMIT = 1
 MAX_RANK_LIMIT = 20
 _SPARK_CONCURRENCY = 8
 
 _USAGE_HINT = (
-    "用法：成交排行 [板块/市场] [成交额|成交量] [每列条数，默认10，最多20]\n"
-    "示例：成交额排行、板块成交排行、板块成交量排行 概念 15、成交额排行 创业板、成交额排行 半导体"
+    "用法：成交排行 [板块/市场] [成交额|成交量] [条数，个股默认前20单列，板块默认前10/后10双列，最多20]\n"
+    "示例：成交额排行、板块成交排行、板块成交量排行 概念 10、成交额排行 创业板、成交额排行 半导体"
 )
 _TOKEN_SPLIT_RE = re.compile(r"[\s,，/|]+")
 _AMOUNT_TOKEN_RE = re.compile(r"^(?:成交额|金额|额|amount)(\d+)?$", re.IGNORECASE)
@@ -116,10 +119,11 @@ def parse_rank_command(command: str, text: str) -> tuple[RankBy, int, str | None
     rank_by = RankBy.VOLUME if "量" in command else RankBy.AMOUNT
     board: str | None = "行业板块" if "板块" in command else None
     board_explicit = False
-    limit = DEFAULT_RANK_LIMIT
+    limit: int | None = None
     raw = text.strip()
     if not raw:
-        return rank_by, limit, board
+        default_limit = DEFAULT_BOARD_RANK_LIMIT if is_board_list_scope(board) else DEFAULT_RANK_LIMIT
+        return rank_by, default_limit, board
 
     tokens = [tok for tok in _TOKEN_SPLIT_RE.split(raw) if tok]
     pending_prefix = False
@@ -167,7 +171,10 @@ def parse_rank_command(command: str, text: str) -> tuple[RankBy, int, str | None
 
     if pending_prefix:
         return _USAGE_HINT
-    return rank_by, limit, board
+    final_limit = (
+        limit if limit is not None else (DEFAULT_BOARD_RANK_LIMIT if is_board_list_scope(board) else DEFAULT_RANK_LIMIT)
+    )
+    return rank_by, final_limit, board
 
 
 def _sparkline_query(row: RankRow) -> str:
@@ -226,31 +233,42 @@ async def _gather_sparklines(
 async def draw_market_rank(
     rank_by: RankBy = RankBy.AMOUNT,
     *,
-    limit: int = DEFAULT_RANK_LIMIT,
+    limit: int | None = None,
     board: str | None = None,
 ) -> str | bytes:
-    """拉取当日成交额或成交量排行榜（左列前排、右列后排）并渲染为图片。"""
-    clamped = max(MIN_RANK_LIMIT, min(int(limit), MAX_RANK_LIMIT))
+    """拉取当日成交额或成交量排行榜并渲染为图片（个股单列前排，板块双列前后排）。"""
+    dual_panel = is_board_list_scope(board)
+    default_limit = DEFAULT_BOARD_RANK_LIMIT if dual_panel else DEFAULT_RANK_LIMIT
+    clamped = max(MIN_RANK_LIMIT, min(int(default_limit if limit is None else limit), MAX_RANK_LIMIT))
     is_volume = rank_by == RankBy.VOLUME
     title = rank_scope_title(board, is_volume=is_volume)
 
     market = get_market()
-    top_result, bottom_result, index_items = await asyncio.gather(
-        market.rank_list(rank_by, limit=clamped, high_first=True, board=board),
-        market.rank_list(rank_by, limit=clamped, high_first=False, board=board),
-        quote_index_items(_INDEX_NAMES),
-    )
-    if is_market_error(top_result):
-        reason = market_error_text(top_result)
-        ai_return(f"【{title}】获取排行数据失败：{reason}")
-        return f"获取{title}失败：{reason}"
-
     failures: list[Failure] = []
     bottom_snapshot: RankSnapshot | None = None
-    if is_market_error(bottom_result):
-        failures.append(Failure(label="后排榜单", reason=market_error_text(bottom_result)))
+    if dual_panel:
+        top_result, bottom_result, index_items = await asyncio.gather(
+            market.rank_list(rank_by, limit=clamped, high_first=True, board=board),
+            market.rank_list(rank_by, limit=clamped, high_first=False, board=board),
+            quote_index_items(_INDEX_NAMES),
+        )
+        if is_market_error(top_result):
+            reason = market_error_text(top_result)
+            ai_return(f"【{title}】获取排行数据失败：{reason}")
+            return f"获取{title}失败：{reason}"
+        if is_market_error(bottom_result):
+            failures.append(Failure(label="后排榜单", reason=market_error_text(bottom_result)))
+        else:
+            bottom_snapshot = bottom_result
     else:
-        bottom_snapshot = bottom_result
+        top_result, index_items = await asyncio.gather(
+            market.rank_list(rank_by, limit=clamped, high_first=True, board=board),
+            quote_index_items(_INDEX_NAMES),
+        )
+        if is_market_error(top_result):
+            reason = market_error_text(top_result)
+            ai_return(f"【{title}】获取排行数据失败：{reason}")
+            return f"获取{title}失败：{reason}"
 
     resolved_title = rank_scope_title(top_result.scope or board, is_volume=is_volume)
     all_rows = list(top_result.rows) + (list(bottom_snapshot.rows) if bottom_snapshot is not None else [])
@@ -260,7 +278,7 @@ async def draw_market_rank(
         logger.warning(f"[SayuStock] {resolved_title} {len(failures)} 项数据获取异常")
 
     average = rank_average_change(top_result.rows)
-    _ai_return_market_rank(top_result, bottom_snapshot, average, failures)
+    _ai_return_market_rank(top_result, bottom_snapshot, average, failures, dual_panel=dual_panel)
 
     html = build_market_rank_html(
         snapshot=top_result,
@@ -269,10 +287,11 @@ async def draw_market_rank(
         sparklines=sparks,
         sources=sources,
         failures=failures,
-        dual_panel=True,
+        dual_panel=dual_panel,
     )
+    page_width = DOUBLE_RANK_WIDTH if dual_panel else rank_page_width(len(top_result.rows), dual_panel=False)
     try:
-        return await render_html(html, width=DOUBLE_RANK_WIDTH, label=resolved_title)
+        return await render_html(html, width=page_width, label=resolved_title)
     except RenderError as error:
         logger.warning(f"[SayuStock] {resolved_title}出图失败: {error}")
         return f"{resolved_title}出图失败"
@@ -313,18 +332,24 @@ def _ai_return_market_rank(
     bottom_snapshot: RankSnapshot | None,
     average: float | None,
     failures: Sequence[Failure] = (),
+    *,
+    dual_panel: bool = False,
 ) -> None:
-    """提取前排与后排结构化文本，通过 ai_return 交给 AI。"""
+    """提取排行结构化文本，通过 ai_return 交给 AI。"""
     try:
         is_volume = snapshot.rank_by == RankBy.VOLUME.value
         title = rank_scope_title(snapshot.scope, is_volume=is_volume)
         avg_text = f"{average:+.2f}%" if average is not None else "暂无数据"
-        bot_count = len(bottom_snapshot.rows) if bottom_snapshot is not None else 0
-        lines = [f"【{title}】前排 TOP {len(snapshot.rows)} / 后排 末 {bot_count}，前排平均涨跌幅: {avg_text}"]
+        if dual_panel or bottom_snapshot is not None:
+            bot_count = len(bottom_snapshot.rows) if bottom_snapshot is not None else 0
+            lines = [f"【{title}】前排 TOP {len(snapshot.rows)} / 后排 末 {bot_count}，前排平均涨跌幅: {avg_text}"]
+        else:
+            lines = [f"【{title}】TOP {len(snapshot.rows)}，平均涨跌幅: {avg_text}"]
         if failures:
             detail = "、".join(f"{f.label}({f.reason})" for f in failures)
             lines.append(f"⚠ {len(failures)} 项数据获取异常：{detail}")
-        lines.append("前排明细:")
+        if dual_panel or bottom_snapshot is not None:
+            lines.append("前排明细:")
         for row in snapshot.rows:
             lines.append(
                 _format_rank_line(
