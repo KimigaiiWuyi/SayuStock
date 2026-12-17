@@ -36,7 +36,6 @@ from .chart_page import (
 from ..utils.constant import ErroText
 from ..utils.time_range import get_session_anchor_date
 from ..utils.render_data import _intraday_day_axis, build_multi_stock_render_data, build_single_stock_render_data
-from ..utils.market.enums import AssetClass
 from ..utils.market.models import Quote, IntradaySeries
 from ..utils.market.display import source_footer
 
@@ -193,10 +192,11 @@ def prepare_single_intraday(series: IntradaySeries) -> ChartPage | str:
     values = numbers(frame_column(data.df, "percentage_change"))
     if not dates or not any(value is not None for value in values):
         return ErroText["notData"]
+    prices = numbers(frame_column(data.df, "price"))
     avg_values = numbers(frame_column(data.df, "avg_percentage_change")) if "avg_percentage_change" in data.df else []
     avg_prices = numbers(frame_column(data.df, "avg_price")) if "avg_price" in data.df else []
     has_yellow = len(avg_values) == len(dates) and any(value is not None for value in avg_values)
-    is_index = series.symbol.asset_class == AssetClass.INDEX
+    is_index = series.symbol.is_cn_index
 
     xs = plot_x(len(dates), bars=True)
     timeline = _timeline(xs, dates, data.day_tick_positions, data.day_tick_labels)
@@ -205,24 +205,38 @@ def prepare_single_intraday(series: IntradaySeries) -> ChartPage | str:
     digits = _price_digits(quote_price)
     panel_legend: list[Legend] = []
     if has_yellow:
-        last_white_pct = next((v for v in reversed(values) if v is not None), 0.0)
-        last_avg_pair = next(
-            ((px, pct) for px, pct in reversed(list(zip(avg_prices, avg_values, strict=True))) if pct is not None),
+        last_white_pair = next(
+            (
+                (px, pct)
+                for px, pct in reversed(list(zip(prices, values, strict=True)))
+                if px is not None and pct is not None
+            ),
             None,
         )
-        if last_avg_pair is not None:
+        last_avg_pair = next(
+            (
+                (px, pct)
+                for px, pct in reversed(list(zip(avg_prices, avg_values, strict=True)))
+                if px is not None and pct is not None
+            ),
+            None,
+        )
+        if last_white_pair is not None and last_avg_pair is not None:
+            last_white_px, last_white_pct = last_white_pair
             last_avg_px, last_avg_pct = last_avg_pair
+            white_text = f"{number_text(last_white_px, digits)} ({percent_text(last_white_pct)})"
+            yellow_text = f"{number_text(last_avg_px, digits)} ({percent_text(last_avg_pct)})"
             if is_index:
                 diff = last_avg_pct - last_white_pct
                 panel_legend = [
-                    Legend("白线(加权)", WHITE, f"{number_text(quote_price, digits)} ({percent_text(last_white_pct)})"),
-                    Legend("黄线(领先)", YELLOW, f"{number_text(last_avg_px, digits)} ({percent_text(last_avg_pct)})"),
+                    Legend("白线(加权)", WHITE, white_text),
+                    Legend("黄线(领先)", YELLOW, yellow_text),
                     Legend("黄白差", _change_color(diff), percent_text(diff)),
                 ]
             else:
                 panel_legend = [
-                    Legend("白线(现价)", WHITE, f"{number_text(quote_price, digits)} ({percent_text(last_white_pct)})"),
-                    Legend("黄线(均价)", YELLOW, f"{number_text(last_avg_px, digits)} ({percent_text(last_avg_pct)})"),
+                    Legend("白线(现价)", WHITE, white_text),
+                    Legend("黄线(均价)", YELLOW, yellow_text),
                 ]
 
     price = Panel(panel_title, LINE_HEIGHT, [], legend=panel_legend)

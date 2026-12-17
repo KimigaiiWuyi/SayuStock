@@ -25,6 +25,7 @@ from ..models import (
     NorthboundFlow,
     FinancialSnapshot,
 )
+from ..models.symbol import is_index_secid as is_index_secid, is_cn_index_secid as is_cn_index_secid
 
 # 北交所代码前缀：东财 secid 与沪深同为 0.，但行情符号必须走 bj 前缀。
 # 各适配器统一引用本常量，避免再出现 0.920000 → sz920000 这类误映射。

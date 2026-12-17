@@ -799,13 +799,41 @@ def test_chart_and_card_gallery_render_with_evidence() -> None:
             unit_hint="元",
             high_first=True,
             caveat=RANKING_CAVEAT,
-            rows=rank_rows_15,
+            rows=rank_rows_15[:10],
             provider="eastmoney",
+            scope="沪深A",
+        )
+        rank_amount_bottom_rows = tuple(
+            RankRow(
+                rank=i + 1,
+                code=f"00{3100 + i:04d}",
+                name=f"地量个股{i + 1}",
+                price=6.4 + i * 0.7,
+                change_pct=((i % 5) - 2) * 0.95,
+                metric=(1.8 + i * 0.35) * 1e6,
+                metric_label="成交额",
+                turnover_pct=0.18 + i * 0.04,
+                amount=(1.8 + i * 0.35) * 1e6,
+                volume=(2800.0 + i * 420.0),
+                sector="纺织服饰",
+            )
+            for i in range(10)
+        )
+        rank_amount_bottom_snap = RankSnapshot(
+            rank_by="amount",
+            rank_by_label="成交额",
+            unit_hint="元",
+            high_first=False,
+            caveat=RANKING_CAVEAT,
+            rows=rank_amount_bottom_rows,
+            provider="eastmoney",
+            scope="沪深A",
         )
         rank_amount_html = build_market_rank_html(
             snapshot=rank_amount_snap,
+            bottom_snapshot=rank_amount_bottom_snap,
             index_items=idx_items,
-            sparklines={r.code: generic_spark for r in rank_rows_15},
+            sparklines={r.code: generic_spark for r in (*rank_rows_15[:10], *rank_amount_bottom_rows)},
             sources=("eastmoney",),
         )
         rank_rows_20 = tuple(
@@ -822,7 +850,23 @@ def test_chart_and_card_gallery_render_with_evidence() -> None:
                 volume=(6.5 - i * 0.22) * 1e8,
                 sector=None,
             )
-            for i in range(20)
+            for i in range(10)
+        )
+        rank_vol_bottom = tuple(
+            RankRow(
+                rank=i + 1,
+                code=f"00{4000 + i:04d}",
+                name=f"缩量示例{i + 1}",
+                price=12.0 + i * 0.6,
+                change_pct=((i % 5) - 2) * 0.8,
+                metric=(1.2 + i * 0.15) * 1e5,
+                metric_label="成交量",
+                turnover_pct=0.15 + i * 0.03,
+                amount=(1.5 + i * 0.2) * 1e6,
+                volume=(1.2 + i * 0.15) * 1e5,
+                sector=None,
+            )
+            for i in range(10)
         )
         rank_volume_snap = RankSnapshot(
             rank_by="volume",
@@ -832,13 +876,25 @@ def test_chart_and_card_gallery_render_with_evidence() -> None:
             caveat=RANKING_CAVEAT,
             rows=rank_rows_20,
             provider="sina",
+            scope="沪深A",
+        )
+        rank_volume_bottom_snap = RankSnapshot(
+            rank_by="volume",
+            rank_by_label="成交量",
+            unit_hint="股",
+            high_first=False,
+            caveat=RANKING_CAVEAT,
+            rows=rank_vol_bottom,
+            provider="sina",
+            scope="沪深A",
         )
         rank_volume_html = build_market_rank_html(
             snapshot=rank_volume_snap,
+            bottom_snapshot=rank_volume_bottom_snap,
             index_items=idx_items,
-            sparklines={r.code: generic_spark for r in rank_rows_20[:-1]},
+            sparklines={r.code: generic_spark for r in (*rank_rows_20, *rank_vol_bottom[:-1])},
             sources=("sina",),
-            failures=[Failure("放量示例20(002019)", "分时接口超时")],
+            failures=[Failure("缩量示例10(004009)", "分时接口超时")],
         )
         rank_board_rows = tuple(
             RankRow(
@@ -868,6 +924,34 @@ def test_chart_and_card_gallery_render_with_evidence() -> None:
             )
             for i in range(8)
         )
+        rank_board_bottom = tuple(
+            RankRow(
+                rank=i + 1,
+                code=f"BK15{10 + i:02d}",
+                name=("燃料电池", "长材", "熟食", "食用菌", "印刷", "印染", "公交", "信托")[i],
+                price=510.0 + i * 120.0,
+                change_pct=(-1.15, -0.57, -0.25, 0.03, 0.08, 0.61, 0.15, -0.99)[i],
+                metric=(18.9 + i * 14.2) * 1e6,
+                metric_label="成交额",
+                turnover_pct=0.35 + i * 0.11,
+                amount=(18.9 + i * 14.2) * 1e6,
+                volume=(1.45 + i * 1.1) * 1e4,
+                sector=None,
+                secid=f"90.BK15{10 + i:02d}",
+                lead_name=(
+                    "亿华通-U",
+                    "三钢闽光",
+                    "紫燕食品",
+                    "华绿生物",
+                    "东港股份",
+                    "富春染织",
+                    "江西长运",
+                    "陕国投A",
+                )[i],
+                lead_change_pct=(1.16, 0.40, 0.26, 0.54, 1.09, 3.29, 0.87, -0.74)[i],
+            )
+            for i in range(8)
+        )
         rank_board_html = build_market_rank_html(
             snapshot=RankSnapshot(
                 rank_by="amount",
@@ -879,20 +963,32 @@ def test_chart_and_card_gallery_render_with_evidence() -> None:
                 provider="eastmoney",
                 scope="行业板块",
             ),
+            bottom_snapshot=RankSnapshot(
+                rank_by="amount",
+                rank_by_label="成交额",
+                unit_hint="元",
+                high_first=False,
+                caveat=RANKING_CAVEAT,
+                rows=rank_board_bottom,
+                provider="eastmoney",
+                scope="行业板块",
+            ),
             index_items=idx_items,
-            sparklines={r.code: generic_spark for r in rank_board_rows},
+            sparklines={r.code: generic_spark for r in (*rank_board_rows, *rank_board_bottom)},
             sources=("eastmoney",),
         )
-        assert 'data-columns="1"' in rank_amount_html and "沪深A股成交额榜" in rank_amount_html
+        assert 'data-columns="2"' in rank_amount_html and "沪深A股成交额榜" in rank_amount_html
+        assert "成交额前排" in rank_amount_html and "成交额后排" in rank_amount_html and ">末1<" in rank_amount_html
         assert 'data-columns="2"' in rank_volume_html and "沪深A股成交量榜" in rank_volume_html
         assert "成交量 650.0万手" in rank_volume_html and "数据来源：新浪财经" in rank_volume_html
-        assert "行业板块成交额榜" in rank_board_html and "领涨 寒武纪-U +9.81%" in rank_board_html
+        assert "行业板块成交额榜" in rank_board_html and "板块成交额前排" in rank_board_html
+        assert "板块成交额后排" in rank_board_html and "领涨 寒武纪-U +9.81%" in rank_board_html
         for subdir, label, width, html in (
             (None, "watchlist-3", watchlist_width(3), watch_html),
             (None, "fund", FUND_WIDTH, fund_html),
-            (None, "rank-amount", rank_page_width(15), rank_amount_html),
+            (None, "rank-amount", rank_page_width(10), rank_amount_html),
             (None, "rank-board-industry", rank_page_width(8), rank_board_html),
-            (None, "rank-volume-2col", rank_page_width(20), rank_volume_html),
+            (None, "rank-volume-2col", rank_page_width(10), rank_volume_html),
             (None, "overview", OVERVIEW_WIDTH, overview_html),
             (None, "all-weather", WEATHER_WIDTH, weather_html),
             ("extras", "paper-holdings", PAPER_HOLDINGS_WIDTH, paper_html),

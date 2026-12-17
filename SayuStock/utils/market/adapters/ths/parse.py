@@ -17,11 +17,11 @@ _BJ_TZ = timezone(timedelta(hours=8))
 
 
 def _is_index_code(prefix: str, code: str) -> bool:
-    """A 股指数代码形态：沪市 000xxx、深市 399xxx（个股沪市 6 开头、深市 000/003 开头）。
+    """A 股指数代码形态：沪 000xxx、深 399xxx、北 899xxx。
 
     解析层对部分指数返回空 sec_type → asset_class 误判 EQUITY，须叠加代码形态判定。
     """
-    return (prefix == "1" and code.startswith("000")) or (prefix == "0" and code.startswith("399"))
+    return (prefix == "1" and code.startswith("000")) or (prefix == "0" and code.startswith(("399", "899")))
 
 
 def ths_symbol_from_secid(secid: str, asset_class: AssetClass) -> tuple[str, str] | None:

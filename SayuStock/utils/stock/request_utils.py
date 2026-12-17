@@ -246,9 +246,13 @@ async def _get_code_id_one(code: str, priority: Optional[str] = None) -> Optiona
             _sec_type = PREFIX_DATA[code_prefix]
         else:
             _sec_type = "未知"
-        # 按代码细化 A 股版块标签（创业板/科创板/京A），供标题展示
+        # 按代码细化 A 股指数与版块标签，供标题展示与资产类别识别
         if code_prefix in ("0", "1"):
-            if main_code.startswith("300"):
+            if (code_prefix == "1" and main_code.startswith("000")) or (
+                code_prefix == "0" and main_code.startswith(("399", "899"))
+            ):
+                _sec_type = "指数"
+            elif main_code.startswith("300"):
                 _sec_type = "创业板"
             elif main_code.startswith("688"):
                 _sec_type = "科创板"
@@ -267,8 +271,11 @@ async def _get_code_id_one(code: str, priority: Optional[str] = None) -> Optiona
         info = chinese_stocks.get(main_code) if _LOCAL_NAME_MARKET.get(main_code[:2]) == code_prefix else None
         return code, (info["name"] if info else ""), _sec_type
 
-    if code in code_id_dict.keys():
-        return code_id_dict[code], code, ""
+    if code in code_id_dict:
+        return code_id_dict[code], code, "指数"
+    lowered = code.lower()
+    if lowered in code_id_dict:
+        return code_id_dict[lowered], code, "指数"
 
     # 带 .us/.h/.kr 时不能把 6 位代码当成 A 股，否则 600519.us 会短路成茅台。
     # 名称表里没有的场内基金、次新：市场能定，名字必须再走搜索。

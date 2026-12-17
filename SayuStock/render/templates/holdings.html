@@ -5,8 +5,9 @@
 {% include "cards.css" %}
 .page { width: {{ width }}px; padding: 24px; }
 .mood { margin: 8px 0 8px; display: block; }
-.list-grid { display: flex; flex-direction: row; gap: 10px; align-items: flex-start; }
+.list-grid { display: flex; flex-direction: row; gap: 12px; align-items: flex-start; }
 .list-column { flex: 1; min-width: 0; gap: 8px; }
+.list-column > .section { margin: 16px 0 4px; }
 .empty-state { padding: 12px 14px; font-size: 15px; color: {{ TEXT_SOFT }}; }
 </style></head><body>
 <main class="page">
@@ -16,20 +17,24 @@
       <b class="page-title">{{ title }}</b>
       <span class="page-subtitle">{{ subtitle }}</span>
     </div>
-    {% if summary %}<div class="column summary"><span>平均涨跌</span><b class="number {{ summary_tone }}">{{ summary }}</b></div>{% endif %}
+    {% if summary %}<div class="column summary"><span>{{ summary_label }}</span><b class="number {{ summary_tone }}">{{ summary }}</b></div>{% endif %}
   </header>
   <img class="mood" src="{{ mood }}" width="{{ mood_width }}" height="{{ mood_height }}" alt="行情表情包">
   {% if cards %}{{ quote_cards(cards, 4, sparklines=card_sparklines) }}{% endif %}
   {% if warning_lines %}
   <div class="column warn"><b>{{ warning_title }}</b>{% for line in warning_lines %}<span>{{ line }}</span>{% endfor %}</div>
   {% endif %}
-  {{ section(section_title, section_note) }}
+  {% if not column_headers %}{{ section(section_title, section_note) }}{% endif %}
   <div class="list-grid" data-columns="{{ columns | length }}">
     {% for rows in columns %}
-    <div class="column list-column">{% for row in rows %}{{ quote_row(row) }}{% endfor %}</div>
+    <div class="column list-column">
+      {% if column_headers and loop.index0 < (column_headers | length) %}{{ section(column_headers[loop.index0][0], column_headers[loop.index0][1]) }}{% endif %}
+      {% for row in rows %}{{ quote_row(row) }}{% endfor %}
+      {% if column_headers and not rows %}<span class="empty-state">暂无可展示的行情</span>{% endif %}
+    </div>
     {% endfor %}
   </div>
-  {% if empty %}<span class="empty-state">暂无可展示的行情</span>{% endif %}
+  {% if empty and not column_headers %}<span class="empty-state">暂无可展示的行情</span>{% endif %}
   {{ footer(source, brand) }}
 </main>
 </body></html>

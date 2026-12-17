@@ -164,6 +164,18 @@ def test_eastmoney_quote_f45_fallback_and_intraday() -> None:
 
     no_name = parse_quote_payload({"data": {"f57": "609999", "f43": 106.0, "f60": 100.0}}, provider_symbol="1.609999")
     assert not is_market_error(no_name) and no_name.symbol.name == "609999" and no_name.ext_session is None
+    hs300_q = parse_quote_payload(
+        {"data": {"f57": "000300", "f58": "沪深300", "f43": 4000.0, "f60": 3990.0}},
+        provider_symbol="1.000300",
+    )
+    assert not is_market_error(hs300_q)
+    assert hs300_q.symbol.asset_class == AssetClass.INDEX and hs300_q.symbol.is_cn_index
+    bz50_q = parse_quote_payload(
+        {"data": {"f57": "899050", "f58": "北证50", "f43": 835.0, "f60": 830.0}},
+        provider_symbol="0.899050",
+    )
+    assert not is_market_error(bz50_q)
+    assert bz50_q.symbol.asset_class == AssetClass.INDEX and bz50_q.symbol.exchange == "BSE"
 
     # 美股延展时段（夜盘 / 盘前 / 盘后 / 休市保留盘后 / 盘中清空）
     us_base: dict[str, object] = {
@@ -606,6 +618,13 @@ def test_sina_parse_symbols_quotes_kline_and_breadth() -> None:
         trade_date="2026-12-17",
     )
     assert not is_market_error(sina_idx) and sina_idx.points[0].avg_price == pytest.approx(3633.963)
+    sina_hs300 = parse_minline_rows(
+        [{"m": "09:30:00", "v": "105811071", "p": "3999.251", "avg_p": "4005.228"}],
+        symbol=SymbolRef("000300", "沪深300", AssetClass.INDEX, "SSE", "1.000300", "指数"),
+        quote=None,
+        trade_date="2026-12-17",
+    )
+    assert not is_market_error(sina_hs300) and sina_hs300.points[0].avg_price == pytest.approx(3999.251)
 
     fljk = {
         "gn_cxy": "gn_cxy,创新药,52,35.11,1.28,3.622,300266423,53116148987,sh688185,20.005,90.20,8.900,康希诺",
@@ -620,10 +639,29 @@ def test_sina_parse_symbols_quotes_kline_and_breadth() -> None:
     assert not is_market_error(sina_board_rank) and sina_board_rank.scope == "概念板块"
     assert [r.name for r in sina_board_rank.rows] == ["半导体", "创新药"]
     assert sina_board_rank.rows[0].lead_name == "寒武纪" and sina_board_rank.rows[0].lead_change_pct == 11.2
+    sina_board_bot = parse_board_rank_summary(
+        {**fljk, "gn_zero": "gn_zero,零成交,1,10.0,0,0,0,0,sh600000,0,10,0,占位"},
+        rank_by=RankBy.AMOUNT,
+        high_first=False,
+        limit=2,
+        scope="概念板块",
+        require_positive_metric=True,
+    )
+    assert not is_market_error(sina_board_bot) and [r.name for r in sina_board_bot.rows] == ["创新药", "半导体"]
     em_board_rank = parse_rank_payload(
         {
             "data": {
                 "diff": [
+                    {
+                        "f12": "BK9999",
+                        "f13": 90,
+                        "f14": "停牌零额",
+                        "f2": 100.0,
+                        "f3": 0.0,
+                        "f5": 0,
+                        "f6": 0.0,
+                        "f8": 0.0,
+                    },
                     {
                         "f12": "BK1036",
                         "f13": 90,
@@ -635,18 +673,20 @@ def test_sina_parse_symbols_quotes_kline_and_breadth() -> None:
                         "f8": 3.42,
                         "f128": "寒武纪-U",
                         "f136": 9.81,
-                    }
+                    },
                 ]
             }
         },
         spec=RANK_SPECS_INTERNAL[RankBy.AMOUNT],
-        high_first=True,
+        high_first=False,
         limit=5,
         allow_any_code=True,
         scope="行业板块",
+        require_positive_metric=True,
     )
     assert not is_market_error(em_board_rank) and em_board_rank.scope == "行业板块"
-    assert em_board_rank.rows[0].secid == "90.BK1036" and em_board_rank.rows[0].lead_name == "寒武纪-U"
+    assert len(em_board_rank.rows) == 1 and em_board_rank.rows[0].secid == "90.BK1036"
+    assert em_board_rank.rows[0].lead_name == "寒武纪-U"
     menu = industry_menu(fljk)
     assert not is_market_error(menu) and menu["创新药"] == "gn_cxy"
     mf = parse_money_flow_rank(

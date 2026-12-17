@@ -154,6 +154,7 @@ def parse_rank_row(
     spec: RankSpecInternal,
     rank: int,
     allow_any_code: bool = False,
+    require_positive_metric: bool = False,
 ) -> RankRow | None:
     code = (opt_str(row, RANK_FIELD["code"]) or "").strip()
     if not code:
@@ -162,6 +163,8 @@ def parse_rank_row(
         return None
     metric = opt_float(row, spec.metric_field)
     if metric is None:
+        return None
+    if require_positive_metric and metric <= 0:
         return None
     name = opt_str(row, RANK_FIELD["name"]) or code
     market_id = opt_int(row, RANK_FIELD["market_id"])
@@ -212,6 +215,7 @@ def parse_rank_payload(
     allow_any_code: bool = False,
     scope: str | None = None,
     unit_hint_override: str | None = None,
+    require_positive_metric: bool = False,
 ) -> RankSnapshot | MarketError:
     root = as_mapping(payload)
     if root is None:
@@ -223,7 +227,13 @@ def parse_rank_payload(
         return empty_error("rank 缺少 diff", provider=PROVIDER)
     rows: list[RankRow] = []
     for item in _iter_diff(data["diff"]):
-        row = parse_rank_row(item, spec=spec, rank=len(rows) + 1, allow_any_code=allow_any_code)
+        row = parse_rank_row(
+            item,
+            spec=spec,
+            rank=len(rows) + 1,
+            allow_any_code=allow_any_code,
+            require_positive_metric=require_positive_metric,
+        )
         if row is None:
             continue
         rows.append(row)

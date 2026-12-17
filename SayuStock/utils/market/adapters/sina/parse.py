@@ -985,10 +985,9 @@ def parse_minline_rows(
             volume = float(row.get("v") or 0.0)
             avg_price = float(row.get("avg_p") or 0.0)
             if symbol.asset_class == AssetClass.INDEX:
-                # 指数分时黄线（领先指标）在新浪里位于 lx 字段，与东财 f58 同口径
+                # 指数分时黄线（领先指标）在新浪里位于 lx 字段；无 lx 时不把均价 avg_p 误作领先线
                 lx_val = _float_obj(row.get("lx"))
-                if lx_val is not None and lx_val > 0:
-                    avg_price = lx_val
+                avg_price = lx_val if lx_val is not None and lx_val > 0 else price
         except (KeyError, TypeError, ValueError):
             continue
         if price <= 0:
@@ -1329,6 +1328,7 @@ def parse_board_rank_summary(
     high_first: bool,
     limit: int,
     scope: str,
+    require_positive_metric: bool = False,
 ) -> RankSnapshot | MarketError:
     """newSinaHy / newFLJK 板块汇总表 → 按成交额或成交量排序的 RankSnapshot。"""
     if rank_by not in (RankBy.AMOUNT, RankBy.VOLUME):
@@ -1354,6 +1354,8 @@ def parse_board_rank_summary(
         name = parts[1].strip() or str(node)
         lead_name = parts[12].strip() if len(parts) > 12 else ""
         metric = amount if rank_by == RankBy.AMOUNT else volume
+        if require_positive_metric and metric <= 0:
+            continue
         parsed.append((metric, str(node), name, price, change_pct, volume, amount, lead_name or None, lead_change))
 
     if not parsed:
@@ -1397,6 +1399,7 @@ def parse_rank_rows(
     high_first: bool,
     limit: int,
     scope: str | None = None,
+    require_positive_metric: bool = False,
 ) -> RankSnapshot | MarketError:
     if not isinstance(rows, list) or not rows:
         return empty_error("新浪排行为空", provider=PROVIDER)
@@ -1411,6 +1414,8 @@ def parse_rank_rows(
         if board_row is None:
             continue
         metric = _row_float(row, metric_key)
+        if require_positive_metric and (metric is None or metric <= 0):
+            continue
         out.append(
             RankRow(
                 rank=len(out) + 1,

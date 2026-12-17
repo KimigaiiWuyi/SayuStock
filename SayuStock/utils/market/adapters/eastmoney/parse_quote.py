@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Mapping
 
+from .._base import BJ_CODE_PREFIXES, is_index_secid
 from ...enums import AssetClass
 from ...errors import MarketError, empty_error, parse_error
 from ...models import Quote, SymbolRef
@@ -12,11 +13,11 @@ from .map_fields import PROVIDER, QUOTE_FIELD
 from ...models.quote import ExtSession
 
 
-def _asset_class(sec_type: str) -> AssetClass:
+def _asset_class(sec_type: str, *, secid: str = "") -> AssetClass:
     t = sec_type.lower()
     if "etf" in t or "基金" in sec_type:
         return AssetClass.ETF
-    if "指数" in sec_type or "index" in t:
+    if "指数" in sec_type or "index" in t or is_index_secid(secid):
         return AssetClass.INDEX
     if "期货" in sec_type or "future" in t:
         return AssetClass.FUTURE
@@ -30,6 +31,8 @@ def _asset_class(sec_type: str) -> AssetClass:
 def _exchange(provider_symbol: str, sec_type: str) -> str:
     if provider_symbol.startswith("1."):
         return "SSE"
+    if "京" in sec_type or (provider_symbol.startswith("0.") and provider_symbol[2:].startswith(BJ_CODE_PREFIXES)):
+        return "BSE"
     if provider_symbol.startswith("0."):
         return "SZSE"
     if provider_symbol.startswith("116.") or "港" in sec_type:
@@ -157,7 +160,7 @@ def parse_quote_payload(
     symbol = SymbolRef(
         code=code,
         name=name,
-        asset_class=_asset_class(sec_type or name_raw),
+        asset_class=_asset_class(sec_type or name_raw, secid=provider_symbol),
         exchange=exchange,
         provider_symbol=provider_symbol,
         sec_type=(sec_type or "").strip(),

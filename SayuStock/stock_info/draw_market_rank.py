@@ -1,4 +1,4 @@
-"""当日成交额 / 成交量排行榜出图与 AI 文本输出（支持全市场、交易板块、板块总榜及具体行业/概念）。"""
+"""当日成交额 / 成交量排行榜出图与 AI 文本输出（双列展示前排与后排，支持分板块）。"""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from ..utils.market.display import market_error_text
 from ..utils.market_rank_html import (
     SPARK_H,
     SPARK_W,
-    rank_page_width,
+    DOUBLE_RANK_WIDTH,
     rank_scope_title,
     format_rank_amount,
     format_rank_volume,
@@ -26,14 +26,14 @@ from ..utils.market_rank_html import (
     build_market_rank_html,
 )
 
-DEFAULT_RANK_LIMIT = 15
+DEFAULT_RANK_LIMIT = 10
 MIN_RANK_LIMIT = 1
-MAX_RANK_LIMIT = 30
+MAX_RANK_LIMIT = 20
 _SPARK_CONCURRENCY = 8
 
 _USAGE_HINT = (
-    "用法：成交排行 [板块/市场] [成交额|成交量] [条数，默认15，最多30]\n"
-    "示例：成交额排行、板块成交排行、板块成交量排行 概念 20、成交额排行 创业板、成交额排行 半导体"
+    "用法：成交排行 [板块/市场] [成交额|成交量] [每列条数，默认10，最多20]\n"
+    "示例：成交额排行、板块成交排行、板块成交量排行 概念 15、成交额排行 创业板、成交额排行 半导体"
 )
 _TOKEN_SPLIT_RE = re.compile(r"[\s,，/|]+")
 _AMOUNT_TOKEN_RE = re.compile(r"^(?:成交额|金额|额|amount)(\d+)?$", re.IGNORECASE)
@@ -200,8 +200,16 @@ async def _gather_sparklines(
     market: MarketDataPort,
     rows: Sequence[RankRow],
 ) -> tuple[dict[str, str], list[str | None], list[Failure]]:
+    # 去重避免小板块前排与后排重叠时重复拉分时
+    unique_rows: list[RankRow] = []
+    seen_codes: set[str] = set()
+    for row in rows:
+        if row.code not in seen_codes:
+            seen_codes.add(row.code)
+            unique_rows.append(row)
+
     sem = asyncio.Semaphore(_SPARK_CONCURRENCY)
-    results = await asyncio.gather(*(_fetch_sparkline(market, row, sem) for row in rows))
+    results = await asyncio.gather(*(_fetch_sparkline(market, row, sem) for row in unique_rows))
     sparks: dict[str, str] = {}
     sources: list[str | None] = []
     failures: list[Failure] = []
@@ -221,79 +229,124 @@ async def draw_market_rank(
     limit: int = DEFAULT_RANK_LIMIT,
     board: str | None = None,
 ) -> str | bytes:
-    """拉取当日成交额或成交量排行榜（支持不同板块）并渲染为图片。"""
+    """拉取当日成交额或成交量排行榜（左列前排、右列后排）并渲染为图片。"""
     clamped = max(MIN_RANK_LIMIT, min(int(limit), MAX_RANK_LIMIT))
     is_volume = rank_by == RankBy.VOLUME
     title = rank_scope_title(board, is_volume=is_volume)
 
     market = get_market()
-    snapshot = await market.rank_list(rank_by, limit=clamped, board=board)
-    if is_market_error(snapshot):
-        reason = market_error_text(snapshot)
+    top_result, bottom_result, index_items = await asyncio.gather(
+        market.rank_list(rank_by, limit=clamped, high_first=True, board=board),
+        market.rank_list(rank_by, limit=clamped, high_first=False, board=board),
+        quote_index_items(_INDEX_NAMES),
+    )
+    if is_market_error(top_result):
+        reason = market_error_text(top_result)
         ai_return(f"【{title}】获取排行数据失败：{reason}")
         return f"获取{title}失败：{reason}"
 
-    resolved_title = rank_scope_title(snapshot.scope or board, is_volume=is_volume)
-    index_items, (sparks, sources, failures) = await asyncio.gather(
-        quote_index_items(_INDEX_NAMES),
-        _gather_sparklines(market, snapshot.rows),
-    )
-    if failures:
-        logger.warning(f"[SayuStock] {resolved_title} {len(failures)}/{len(snapshot.rows)} 只分时走势获取失败")
+    failures: list[Failure] = []
+    bottom_snapshot: RankSnapshot | None = None
+    if is_market_error(bottom_result):
+        failures.append(Failure(label="后排榜单", reason=market_error_text(bottom_result)))
+    else:
+        bottom_snapshot = bottom_result
 
-    average = rank_average_change(snapshot.rows)
-    _ai_return_market_rank(snapshot, average, failures)
+    resolved_title = rank_scope_title(top_result.scope or board, is_volume=is_volume)
+    all_rows = list(top_result.rows) + (list(bottom_snapshot.rows) if bottom_snapshot is not None else [])
+    sparks, sources, spark_failures = await _gather_sparklines(market, all_rows)
+    failures.extend(spark_failures)
+    if failures:
+        logger.warning(f"[SayuStock] {resolved_title} {len(failures)} 项数据获取异常")
+
+    average = rank_average_change(top_result.rows)
+    _ai_return_market_rank(top_result, bottom_snapshot, average, failures)
 
     html = build_market_rank_html(
-        snapshot=snapshot,
+        snapshot=top_result,
+        bottom_snapshot=bottom_snapshot,
         index_items=index_items,
         sparklines=sparks,
         sources=sources,
         failures=failures,
+        dual_panel=True,
     )
     try:
-        return await render_html(html, width=rank_page_width(len(snapshot.rows)), label=resolved_title)
+        return await render_html(html, width=DOUBLE_RANK_WIDTH, label=resolved_title)
     except RenderError as error:
         logger.warning(f"[SayuStock] {resolved_title}出图失败: {error}")
         return f"{resolved_title}出图失败"
 
 
+def _format_rank_line(
+    row: RankRow,
+    *,
+    prefix: str,
+    is_volume: bool,
+    unit_hint: str,
+    scope: str | None,
+) -> str:
+    price = f"{row.price:.2f}" if row.price is not None else "N/A"
+    change = f"{row.change_pct:+.2f}%" if row.change_pct is not None else "N/A"
+    turnover = f"{row.turnover_pct:.2f}%" if row.turnover_pct is not None else "N/A"
+    amt = format_rank_amount(row.amount if row.amount is not None else (None if is_volume else row.metric))
+    vol = format_rank_volume(
+        row.volume if row.volume is not None else (row.metric if is_volume else None),
+        unit_hint=unit_hint,
+        scope=scope,
+    )
+    tag_parts: list[str] = []
+    if row.sector:
+        tag_parts.append(row.sector)
+    if row.lead_name:
+        lead_chg = f" {row.lead_change_pct:+.2f}%" if row.lead_change_pct is not None else ""
+        tag_parts.append(f"领涨:{row.lead_name}{lead_chg}")
+    tag = f" [{' / '.join(tag_parts)}]" if tag_parts else ""
+    return (
+        f"  {prefix}{row.rank} {row.name}({row.code}){tag}: "
+        f"现价 {price} {change} | 成交额 {amt or 'N/A'} | 成交量 {vol or 'N/A'} | 换手 {turnover}"
+    )
+
+
 def _ai_return_market_rank(
     snapshot: RankSnapshot,
+    bottom_snapshot: RankSnapshot | None,
     average: float | None,
     failures: Sequence[Failure] = (),
 ) -> None:
-    """提取榜单结构化文本，通过 ai_return 交给 AI。"""
+    """提取前排与后排结构化文本，通过 ai_return 交给 AI。"""
     try:
         is_volume = snapshot.rank_by == RankBy.VOLUME.value
         title = rank_scope_title(snapshot.scope, is_volume=is_volume)
         avg_text = f"{average:+.2f}%" if average is not None else "暂无数据"
-        lines = [f"【{title}】TOP {len(snapshot.rows)}，平均涨跌幅: {avg_text}"]
+        bot_count = len(bottom_snapshot.rows) if bottom_snapshot is not None else 0
+        lines = [f"【{title}】前排 TOP {len(snapshot.rows)} / 后排 末 {bot_count}，前排平均涨跌幅: {avg_text}"]
         if failures:
-            detail = "、".join(f.label for f in failures)
-            lines.append(f"⚠ {len(failures)} 只分时走势获取失败（榜单行情已保留）：{detail}")
-        lines.append("榜单明细:")
+            detail = "、".join(f"{f.label}({f.reason})" for f in failures)
+            lines.append(f"⚠ {len(failures)} 项数据获取异常：{detail}")
+        lines.append("前排明细:")
         for row in snapshot.rows:
-            price = f"{row.price:.2f}" if row.price is not None else "N/A"
-            change = f"{row.change_pct:+.2f}%" if row.change_pct is not None else "N/A"
-            turnover = f"{row.turnover_pct:.2f}%" if row.turnover_pct is not None else "N/A"
-            amt = format_rank_amount(row.amount if row.amount is not None else (None if is_volume else row.metric))
-            vol = format_rank_volume(
-                row.volume if row.volume is not None else (row.metric if is_volume else None),
-                unit_hint=snapshot.unit_hint,
-                scope=snapshot.scope,
-            )
-            tag_parts: list[str] = []
-            if row.sector:
-                tag_parts.append(row.sector)
-            if row.lead_name:
-                lead_chg = f" {row.lead_change_pct:+.2f}%" if row.lead_change_pct is not None else ""
-                tag_parts.append(f"领涨:{row.lead_name}{lead_chg}")
-            tag = f" [{' / '.join(tag_parts)}]" if tag_parts else ""
             lines.append(
-                f"  #{row.rank} {row.name}({row.code}){tag}: "
-                f"现价 {price} {change} | 成交额 {amt or 'N/A'} | 成交量 {vol or 'N/A'} | 换手 {turnover}"
+                _format_rank_line(
+                    row,
+                    prefix="#",
+                    is_volume=is_volume,
+                    unit_hint=snapshot.unit_hint,
+                    scope=snapshot.scope,
+                )
             )
+        if bottom_snapshot is not None and bottom_snapshot.rows:
+            lines.append("后排明细:")
+            for row in bottom_snapshot.rows:
+                lines.append(
+                    _format_rank_line(
+                        row,
+                        prefix="末",
+                        is_volume=is_volume,
+                        unit_hint=bottom_snapshot.unit_hint,
+                        scope=bottom_snapshot.scope or snapshot.scope,
+                    )
+                )
         if snapshot.caveat:
             lines.append(f"注：{snapshot.caveat}")
         ai_return("\n".join(lines))

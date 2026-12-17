@@ -573,6 +573,20 @@ def test_resolve_layer_strict_and_local_short_circuit(monkeypatch: pytest.Monkey
     monkeypatch.setattr(ru, "ClientSession", _boom)
     assert asyncio.run(get_code_id_strict("1.600519")) == ("1.600519", chinese_stocks["600519"]["name"], "沪A")
     assert asyncio.run(get_code_id_strict("600519")) == ("1.600519", chinese_stocks["600519"]["name"], "沪A")
+    assert asyncio.run(get_code_id_strict("沪深300")) == ("1.000300", "沪深300", "指数")
+    assert asyncio.run(get_code_id_strict("HS300")) == ("1.000300", "HS300", "指数")
+    assert asyncio.run(get_code_id_strict("深证成指")) == ("0.399001", "深证成指", "指数")
+    assert asyncio.run(get_code_id_strict("中证500")) == ("1.000905", "中证500", "指数")
+    assert asyncio.run(get_code_id_strict("北证50")) == ("0.899050", "北证50", "指数")
+    assert asyncio.run(get_code_id_strict("1.000300")) == ("1.000300", "", "指数")
+    assert asyncio.run(get_code_id_strict("0.399006")) == ("0.399006", "", "指数")
+    assert asyncio.run(get_code_id_strict("0.899050")) == ("0.899050", "", "指数")
+    from SayuStock.utils.market.adapters._base import resolve_em_symbol
+
+    hs300_ref = asyncio.run(resolve_em_symbol("沪深300"))
+    bz50_ref = asyncio.run(resolve_em_symbol("北证50"))
+    assert hs300_ref is not None and hs300_ref.asset_class == AssetClass.INDEX and hs300_ref.is_cn_index
+    assert bz50_ref is not None and bz50_ref.asset_class == AssetClass.INDEX and bz50_ref.exchange == "BSE"
 
 
 def test_symbol_suffix_display_and_query_overrides(monkeypatch: pytest.MonkeyPatch) -> None:

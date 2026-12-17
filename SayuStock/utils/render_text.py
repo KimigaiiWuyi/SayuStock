@@ -24,7 +24,7 @@ import pandas as pd
 from .indicators import swing_stats, normalize_pct, compute_indicators
 from .time_range import get_session_anchor_date
 from .render_data import IpoCalendarRow, IpoCalendarRenderData
-from .market.enums import IpoStage, AssetClass
+from .market.enums import IpoStage
 from .market.models import Quote, KlineSeries, BoardSnapshot, IntradaySeries
 from .market.convert.dataframe import kline_to_df
 
@@ -343,9 +343,8 @@ def _intraday_yellow_line_text(series: IntradaySeries, ndays: int) -> str:
         return ""
     last = valid_points[-1]
     avg_pct = (last.avg_price / ref - 1.0) * 100.0
-    white_px = q.price if (ndays == 1 and q is not None and q.price > 0) else last.price
-    white_pct = (white_px / ref - 1.0) * 100.0
-    if series.symbol.asset_class == AssetClass.INDEX:
+    white_pct = (last.price / ref - 1.0) * 100.0
+    if series.symbol.is_cn_index:
         diff = avg_pct - white_pct
         return f"黄线(领先指标): {last.avg_price:.2f} ({avg_pct:+.2f}%)  黄白差: {diff:+.2f}%"
     return f"分时均价(黄线): {last.avg_price:.2f} ({avg_pct:+.2f}%)"

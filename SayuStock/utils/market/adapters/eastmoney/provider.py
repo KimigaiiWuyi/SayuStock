@@ -10,6 +10,7 @@ from collections.abc import Sequence
 
 from gsuid_core.logger import logger
 
+from .._base import BJ_CODE_PREFIXES, is_index_secid
 from ...enums import RankBy, BoardKind, IpoMarket, ValueKind, AssetClass, KlinePeriod, coerce_ipo_market
 from ...errors import MarketError, not_found, empty_error, unsupported, network_error, is_market_error
 from ...models import (
@@ -70,7 +71,7 @@ def _sec_type_to_asset(sec_type: str, *, secid: str = "") -> AssetClass:
         return AssetClass.FUND
     if "基金" in sec_type:
         return AssetClass.ETF
-    if "指数" in sec_type:
+    if "指数" in sec_type or is_index_secid(secid):
         return AssetClass.INDEX
     if "期货" in sec_type:
         return AssetClass.FUTURE
@@ -82,8 +83,8 @@ def _sec_type_to_asset(sec_type: str, *, secid: str = "") -> AssetClass:
 def _exchange_of(secid: str, sec_type: str) -> str:
     if secid.startswith("1."):
         return "SSE"
-    if "京" in sec_type:
-        # 北交所 secid 前缀与深市同为 0.，须先按 sec_type 判定
+    if "京" in sec_type or (secid.startswith("0.") and secid[2:].startswith(BJ_CODE_PREFIXES)):
+        # 北交所 secid 前缀与深市同为 0.，须按 sec_type 或代码段先判定
         return "BSE"
     if secid.startswith("0."):
         return "SZSE"
@@ -400,6 +401,19 @@ class EastMoneyMarketData:
             return first_err
         return not_found(f"未找到板块「{raw}」", provider=PROVIDER)
 
+    @staticmethod
+    def _exclude_inactive_fs(fs: str) -> str:
+        """升序查量额后排时补上 f:!50，避开退市/长期停牌股占满首页。"""
+        clauses: list[str] = []
+        for part in fs.split(","):
+            clause = part.strip()
+            if not clause:
+                continue
+            if "f:!50" not in clause:
+                clause = f"{clause}+f:!50" if clause.startswith("b:") else f"{clause} f:!50"
+            clauses.append(clause)
+        return ",".join(clauses)
+
     async def rank_list(
         self,
         rank_by: RankBy | str,
@@ -421,9 +435,13 @@ class EastMoneyMarketData:
         if isinstance(resolved, MarketError):
             return resolved
         fs, scope_label, include_lead, allow_any_code, unit_hint_override = resolved
+        filter_zero = not use_high_first and key in (RankBy.AMOUNT, RankBy.VOLUME)
+        if filter_zero:
+            fs = self._exclude_inactive_fs(fs)
+        pz = min(100, max(lim + 30, 50)) if filter_zero else min(100, max(lim, 40))
         url = "https://push2.eastmoney.com/api/qt/clist/get"
         params = [
-            ("pz", str(min(100, max(lim, 40)))),
+            ("pz", str(pz)),
             ("po", str(po)),
             ("np", "1"),
             ("fltt", "2"),
@@ -444,6 +462,7 @@ class EastMoneyMarketData:
             allow_any_code=allow_any_code,
             scope=scope_label,
             unit_hint_override=unit_hint_override,
+            require_positive_metric=filter_zero,
         )
 
     async def hotmap(self) -> BoardSnapshot | MarketError:

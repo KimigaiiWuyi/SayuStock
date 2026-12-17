@@ -443,7 +443,14 @@ class SinaMarketData(PartialMarketData):
                 payload = await fetch_fljk_summary("area")
             if isinstance(payload, str):
                 return network_error(payload, provider=PROVIDER)
-            return parse_board_rank_summary(payload, rank_by=key, high_first=high, limit=lim, scope=scope)
+            return parse_board_rank_summary(
+                payload,
+                rank_by=key,
+                high_first=high,
+                limit=lim,
+                scope=scope,
+                require_positive_metric=not high,
+            )
 
         if key in SINA_RANK_SORT:
             high = True if high_first is None else bool(high_first)
@@ -460,10 +467,19 @@ class SinaMarketData(PartialMarketData):
                     return unsupported(f"新浪不支持板块排行 {scope}", provider=PROVIDER)
                 node = resolved_node
                 scope_label = scope
-            rows = await fetch_node_rows(node, sort=SINA_RANK_SORT[key], asc=not high, limit=lim)
+            filter_zero = not high and key in (RankBy.AMOUNT, RankBy.VOLUME)
+            fetch_lim = min(100, lim + 30) if filter_zero else lim
+            rows = await fetch_node_rows(node, sort=SINA_RANK_SORT[key], asc=not high, limit=fetch_lim)
             if isinstance(rows, MarketError):
                 return rows
-            return parse_rank_rows(rows, rank_by=key, high_first=high, limit=lim, scope=scope_label)
+            return parse_rank_rows(
+                rows,
+                rank_by=key,
+                high_first=high,
+                limit=lim,
+                scope=scope_label,
+                require_positive_metric=filter_zero,
+            )
 
         if scope and scope not in ("沪深A", "A股", "a股", "沪深"):
             return unsupported(f"新浪资金流排行不支持指定板块 {scope}", provider=PROVIDER)
