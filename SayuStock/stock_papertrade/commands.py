@@ -485,10 +485,10 @@ async def send_init_command(bot: Bot, ev: Event) -> list[str] | None:
     need_rebuild: bool = not existing.kanban_init_root_id or not existing.kanban_period_root_id
     if not need_rebuild and existing.kanban_period_root_id:
         try:
-            from gsuid_core.ai_core.planning.models import AIAgentTask
+            from gsuid_core.ai_core.planning.kanban import get_task_status
 
-            period_root = await AIAgentTask.get_by_id(existing.kanban_period_root_id)
-            if period_root is None or period_root.status in ("failed", "cancelled", "completed"):
+            period_status = await get_task_status(existing.kanban_period_root_id)
+            if period_status is None or period_status in ("failed", "cancelled", "completed"):
                 need_rebuild = True
         except Exception:
             pass  # 框架查询异常时保持旧行为（不误重建）

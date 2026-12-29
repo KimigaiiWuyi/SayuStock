@@ -91,11 +91,11 @@ def extract_res_handles(text: str) -> List[str]:
 
 async def load_image_bytes_from_res(res_id: str) -> bytes | None:
     try:
-        from gsuid_core.ai_core.planning.models import AIAgentArtifact
+        from gsuid_core.ai_core.planning.workspace import read_artifact
     except ImportError as e:
-        logger.warning(f"[holdings_analysis] import AIAgentArtifact 失败: {e}")
+        logger.warning(f"[holdings_analysis] import read_artifact 失败: {e}")
         return None
-    art = await AIAgentArtifact.get_by_id(res_id)
+    art = await read_artifact(res_id)
     if art is None:
         return None
     path = (art.payload_path or "").strip()
