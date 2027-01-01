@@ -80,7 +80,7 @@ async def run_macro_heartbeat(*, force: bool = False, ev: Optional[Event] = None
     return summary
 
 
-@scheduler.scheduled_job("cron", hour="8,12,20", minute=40, id=_CRON_JOB_ID)
+@scheduler.scheduled_job("cron", hour="8,12,20", minute=40, id=_CRON_JOB_ID, replace_existing=True)
 async def _macro_heartbeat_job() -> None:
     status = await run_macro_heartbeat()
     logger.info(f"{_LOG} cron: {status}")

@@ -302,6 +302,6 @@ async def send_future_stock(bot: Bot, ev: Event) -> None:
 
 
 # 每日晚上十一点保存当天数据
-@scheduler.scheduled_job("cron", hour=23, minute=0)
+@scheduler.scheduled_job("cron", hour=23, minute=0, id="sayustock_info_save_data", replace_existing=True)
 async def save_data_sayustock() -> None:
     await draw_info_img(is_save=True)

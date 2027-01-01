@@ -275,7 +275,7 @@ async def send_delete_subscribe_info(bot: Bot, ev: Event) -> None:
 
 
 # 每隔十分钟检查一次订阅
-@scheduler.scheduled_job("cron", minute="1-59/5")
+@scheduler.scheduled_job("cron", minute="1-59/5", id="sayustock_news_send_subscribe_info", replace_existing=True)
 async def send_subscribe_info() -> None:
     await asyncio.sleep(15 + random.random() * 10)
     datas = await gs_subscribe.get_subscribe(TASK_NAME)
@@ -401,7 +401,7 @@ async def _push_digest(category: int, label: str) -> None:
 
 
 # 类别2：每小时整点推送上一小时的新闻汇总
-@scheduler.scheduled_job("cron", minute=0)
+@scheduler.scheduled_job("cron", minute=0, id="sayustock_news_push_hourly_digest", replace_existing=True)
 async def push_hourly_digest() -> None:
     await _push_digest(CATEGORY_HOURLY, "小时汇总")
 
@@ -415,7 +415,9 @@ _TRADING_SESSION_LABELS = {
 }
 
 
-@scheduler.scheduled_job("cron", hour="8,12,16,22", minute=0)
+@scheduler.scheduled_job(
+    "cron", hour="8,12,16,22", minute=0, id="sayustock_news_push_trading_session_digest", replace_existing=True
+)
 async def push_trading_session_digest() -> None:
     # 按北京时间墙钟取时段名，避免部署时区与调度器配置不一致时标错段
     label = _TRADING_SESSION_LABELS.get(now_bjt().hour, "交易时段汇总")
@@ -423,13 +425,13 @@ async def push_trading_session_digest() -> None:
 
 
 # 类别4：每日 08:00 推送一次
-@scheduler.scheduled_job("cron", hour=8, minute=0)
+@scheduler.scheduled_job("cron", hour=8, minute=0, id="sayustock_news_push_daily_digest", replace_existing=True)
 async def push_daily_digest() -> None:
     await _push_digest(CATEGORY_DAILY, "每日汇总")
 
 
 # 每天凌晨零点，清理超过 24h 的旧新闻缓存（保留隔夜部分供早间汇总推送取用）
-@scheduler.scheduled_job("cron", hour=0, minute=0)
+@scheduler.scheduled_job("cron", hour=0, minute=0, id="sayustock_news_clean_data", replace_existing=True)
 async def clean_news_data() -> None:
     logger.info("[SayuStock] 开始执行[清理过期新闻缓存]")
     await clean_news()

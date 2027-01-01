@@ -16,7 +16,7 @@ sv_stock_cloudmap = SV("大盘云图")
 
 
 # 每日零点二十清理过期缓存数据，避免每天全量清空影响长周期缓存。
-@scheduler.scheduled_job("cron", hour=0, minute=20)
+@scheduler.scheduled_job("cron", hour=0, minute=20, id="sayustock_cloudmap_delete_all_data", replace_existing=True)
 async def delete_all_data() -> None:
     retention_days = int(STOCK_CONFIG.get_config("stock_cache_retention_days").data)
     expired_before = datetime.datetime.now() - timedelta(days=retention_days)
